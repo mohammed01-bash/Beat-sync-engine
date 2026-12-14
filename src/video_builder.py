@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -131,6 +133,66 @@ def _render_segment(
     _run(cmd)
 
 
+# Proxy cache: each source clip is transcoded once at the output size/fps.
+DEFAULT_CACHE_DIR = ".cache/proxies"
+PROXY_CRF = 16  # near-transparent intermediate; segments are re-encoded at crf 20
+PROXY_PREVIEW_CRF = 23
+PROXY_PRESET = "veryfast"
+
+
+def _source_stamp(path: Path) -> dict:
+    st = path.stat()
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+
+def proxy_path(clip: Path, cache_dir: Path, width: int, height: int, fps: int, preview: bool) -> Path:
+    """Cache location of ``clip``'s proxy for one output format (stable across runs)."""
+    tag = "preview" if preview else "full"
+    key = f"{clip.resolve()}|{width}x{height}|{fps}|{tag}"
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+    return cache_dir / f"{clip.stem}_{width}x{height}_{fps}fps_{tag}_{digest}.mp4"
+
+
+def ensure_proxy(
+    clip: Path, cache_dir: Path, width: int, height: int, fps: int, preview: bool = False,
+) -> tuple[Path, bool]:
+    """Return ``(proxy, created)``: ``clip`` transcoded to ``width x height`` at ``fps``.
+
+    The proxy is reused while the source file's size and mtime match the
+    stamp stored next to it (``<proxy>.json``); otherwise it is re-encoded in
+    place. Proxies are video-only, ``yuv420p`` with a one-second GOP so
+    segment seeks stay fast and frame-accurate.
+    """
+    clip = Path(clip)
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    proxy = proxy_path(clip, cache_dir, width, height, fps, preview)
+    stamp_file = proxy.with_suffix(".json")
+    stamp = _source_stamp(clip)
+    if proxy.is_file() and stamp_file.is_file():
+        try:
+            if json.loads(stamp_file.read_text(encoding="utf-8")) == stamp:
+                return proxy, False
+        except (ValueError, OSError):
+            pass
+
+    partial = proxy.with_name(proxy.stem + ".partial.mp4")
+    _run([
+        "ffmpeg", "-y", "-v", "error", "-i", str(clip),
+        "-an", "-sn", "-dn",
+        "-vf", _video_filter(width, height, fps),
+        "-c:v", "libx264",
+        "-preset", PREVIEW_PRESET if preview else PROXY_PRESET,
+        "-crf", str(PROXY_PREVIEW_CRF if preview else PROXY_CRF),
+        "-g", str(fps), "-pix_fmt", "yuv420p", "-r", str(fps),
+        "-flags:v", "+bitexact", *_NO_METADATA_ARGS,
+        str(partial),
+    ])
+    os.replace(partial, proxy)
+    stamp_file.write_text(json.dumps(stamp), encoding="utf-8")
+    return proxy, True
+
+
 # Tolerance for float comparisons between clip time and segment time.
 _EPS = 1e-6
 
@@ -210,6 +272,7 @@ def build_video(
     shuffle: bool = False,
     seed: int | None = None,
     preview: bool = False,
+    cache_dir: str | Path | None = None,
 ) -> str:
     """Assemble a beat-synced video.
 
@@ -221,6 +284,10 @@ def build_video(
     given. ``preview`` renders at 480p (short side) with the x264
     ``ultrafast`` preset. MP3/AAC audio is muxed unchanged (no re-encode);
     other formats are encoded to AAC 192k.
+
+    With ``cache_dir`` each clip is first transcoded once to a proxy at the
+    output size and fps (see ``ensure_proxy``) and segments are cut from the
+    proxies; ``None`` cuts straight from the sources.
     """
     _require_tools()
     if len(cut_points) < 2:
@@ -234,7 +301,11 @@ def build_video(
         preset = PREVIEW_PRESET
 
     clips = discover_clips(clips_dir)
-    durations = {clip: probe_duration(clip) for clip in clips}
+    sources = {clip: clip for clip in clips}
+    if cache_dir is not None:
+        for clip in tqdm(clips, desc="Preparing proxies", unit="clip"):
+            sources[clip], _ = ensure_proxy(clip, Path(cache_dir), width, height, fps, preview)
+    durations = {clip: probe_duration(sources[clip]) for clip in clips}
     rng = random.Random(seed)
 
     frame_marks = [round(t * fps) for t in cut_points]
@@ -251,7 +322,7 @@ def build_video(
 
         for plan in tqdm(plans, desc="Rendering segments", unit="seg"):
             seg_path = tmp_dir / f"seg_{plan.index:05d}.mp4"
-            _render_segment(plan.clip, plan.start, plan.frames, plan.loop, seg_path, width, height, fps, preset)
+            _render_segment(sources[plan.clip], plan.start, plan.frames, plan.loop, seg_path, width, height, fps, preset)
             segment_paths.append(seg_path)
 
         if not segment_paths:

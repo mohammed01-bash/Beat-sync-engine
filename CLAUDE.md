@@ -8,3 +8,5 @@
 
 - **Presets:** tuning lives in `presets/*.yaml` (keys = CLI flag names without `--`); load with `--preset`, explicit flags always win. Add new CLI options through `build_parser()` in `main.py` so presets pick them up automatically.
 - **Testing media:** never commit media (`input/`, `output/`, `*.mp3`, `*.mp4`); tests generate tiny synthetic audio/clips in `tmp_path`.
+- **Proxy cache:** renders read clips from `.cache/proxies/` (git-ignored). Delete that folder to force re-encoding; tests must pass an explicit `tmp_path` cache dir.
+- **Fast sync checks:** prefer `--dry-run` or `--click FILE.wav` over rendering when tuning cut parameters.

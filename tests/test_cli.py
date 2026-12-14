@@ -237,3 +237,71 @@ def test_preview_forwarded(monkeypatch):
     monkeypatch.setattr(cli, "build_video", lambda cuts, **kw: seen.update(kw) or kw["output_path"])
     assert cli.main(BASE + ["--preview"]) == 0 and seen["preview"] is True
     assert cli.main(BASE) == 0 and seen["preview"] is False
+
+
+def _fake_analysis(monkeypatch, cuts=(0.0, 0.5, 1.25, 2.0)):
+    import main as cli
+
+    seen = {}
+
+    def fake_analyze(audio, **kw):
+        seen.update(kw)
+        return {"bpm": 120.0, "duration": cuts[-1], "cut_points": list(cuts), "clip_count": len(cuts) - 1,
+                "debug": []}
+
+    monkeypatch.setattr(cli, "analyze_beats", fake_analyze)
+    return cli, seen
+
+
+def test_click_only_needs_no_clips_or_output(monkeypatch, capsys):
+    cli, _ = _fake_analysis(monkeypatch)
+    written = {}
+    monkeypatch.setattr(cli, "write_click_track", lambda audio, times, out: written.update(
+        audio=audio, times=list(times), out=out) or out)
+    monkeypatch.setattr(cli, "build_video", lambda *a, **k: (_ for _ in ()).throw(AssertionError("rendered")))
+    assert cli.main(["--audio", "a.wav", "--click", "c.wav"]) == 0
+    assert written == {"audio": "a.wav", "times": [0.5, 1.25], "out": "c.wav"}
+    assert "Wrote click track c.wav" in capsys.readouterr().out
+
+
+def test_click_with_clips_and_output_also_renders(monkeypatch):
+    cli, _ = _fake_analysis(monkeypatch)
+    rendered = {}
+    monkeypatch.setattr(cli, "write_click_track", lambda audio, times, out: out)
+    monkeypatch.setattr(cli, "build_video", lambda cuts, **kw: rendered.update(kw) or kw["output_path"])
+    assert cli.main(BASE + ["--click", "c.wav"]) == 0 and rendered["output_path"] == "out.mp4"
+
+
+def test_click_with_only_one_of_clips_or_output_is_an_error():
+    with pytest.raises(SystemExit):
+        parse_args(["--audio", "a.wav", "--click", "c.wav", "--output", "o.mp4"])
+
+
+def test_click_end_to_end_real_audio(tmp_path, monkeypatch):
+    import numpy as np
+    import soundfile as sf
+
+    cli, _ = _fake_analysis(monkeypatch, cuts=(0.0, 0.5, 1.0))
+    sr = 8000
+    sf.write(str(tmp_path / "s.wav"), np.zeros(sr), sr)
+    out = tmp_path / "click.wav"
+    assert cli.main(["--audio", str(tmp_path / "s.wav"), "--click", str(out)]) == 0
+    y, rate = sf.read(str(out))
+    assert rate == sr and np.flatnonzero(np.abs(y) > 0.05)[0] == pytest.approx(0.5 * sr, abs=2)
+
+
+def test_cache_defaults_and_no_cache(monkeypatch):
+    cli, _ = _fake_analysis(monkeypatch)
+    seen = {}
+    monkeypatch.setattr(cli, "build_video", lambda cuts, **kw: seen.update(kw) or kw["output_path"])
+    assert cli.main(BASE) == 0 and seen["cache_dir"] == ".cache/proxies"
+    assert cli.main(BASE + ["--cache-dir", "/tmp/x"]) == 0 and seen["cache_dir"] == "/tmp/x"
+    assert cli.main(BASE + ["--no-cache"]) == 0 and seen["cache_dir"] is None
+
+
+def test_preset_can_disable_cache_and_flag_reenables(tmp_path, monkeypatch):
+    cli, _ = _fake_analysis(monkeypatch)
+    preset = tmp_path / "p.yaml"
+    preset.write_text("cache: false\n")
+    assert parse_args(BASE + ["--preset", str(preset)]).cache is False
+    assert parse_args(BASE + ["--preset", str(preset), "--cache"]).cache is True

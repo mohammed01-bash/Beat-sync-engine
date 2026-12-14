@@ -18,14 +18,15 @@ from src.audio_analyzer import (
     DEFAULT_SNARE_MIN_DB,
     analyze_beats,
 )
-from src.video_builder import SUPPORTED_RESOLUTIONS, build_video
+from src.click_track import write_click_track
+from src.video_builder import DEFAULT_CACHE_DIR, SUPPORTED_RESOLUTIONS, build_video
 
 
 # Options never read from or written to a preset (the preset machinery itself).
 PRESET_META_KEYS = ("help", "preset", "save_preset")
 # Per-run inputs/outputs: a preset may set them, but --save-preset leaves them out
 # so a saved preset holds only tuning options and can be reused across songs.
-PRESET_RUN_KEYS = ("audio", "clips_dir", "output", "dry_run")
+PRESET_RUN_KEYS = ("audio", "clips_dir", "output", "dry_run", "click")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -35,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
                "names without '--', e.g. 'start-bpm: 175' or 'shuffle: true'); flags given on "
                "the command line override the preset. --save-preset FILE.yaml writes the "
                "current tuning options (everything except --audio/--clips-dir/--output/"
-               "--dry-run and the preset flags).",
+               "--dry-run/--click and the preset flags).",
     )
     parser.add_argument("--preset", metavar="FILE.yaml",
                         help="Load options from a YAML preset (e.g. presets/why20sec.yaml); "
@@ -45,8 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "Without --audio it only saves and exits.")
     parser.add_argument("--audio", help="Path to the audio track (required unless only --save-preset).")
     parser.add_argument("--clips-dir", help="Directory containing .mp4/.mov/.mkv/.webm clips "
-                                            "(required unless --dry-run).")
-    parser.add_argument("--output", help="Path of the output MP4 file (required unless --dry-run).")
+                                            "(required to render; see --dry-run and --click).")
+    parser.add_argument("--output", help="Path of the output MP4 file (required to render; "
+                                         "see --dry-run and --click).")
     parser.add_argument("--mode", choices=["beats", "spikes", "drops"], default="beats",
                         help="'beats' cuts on the tempo grid; 'spikes' cuts on the loudest "
                              "acoustic transients for fast-paced edits; 'drops' detects drop "
@@ -114,6 +116,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Shuffle the clip playlist order (each clip still plays sequentially).")
     parser.add_argument("--seed", type=int, default=None,
                         help="Random seed for a reproducible shuffled playlist (implies --shuffle).")
+    parser.add_argument("--cache", action=argparse.BooleanOptionalAction, default=True,
+                        help="Transcode each clip once to a proxy at the output size/fps "
+                             "(480p with --preview) and render from it; proxies are reused while "
+                             "the source's size and mtime are unchanged. --no-cache renders "
+                             "straight from the sources (default: on).")
+    parser.add_argument("--cache-dir", default=DEFAULT_CACHE_DIR,
+                        help=f"Proxy cache folder (default: {DEFAULT_CACHE_DIR}).")
+    parser.add_argument("--click", metavar="FILE.wav",
+                        help="Write the song with a short click at every cut time (WAV, song at "
+                             "-6 dB). Without --clips-dir/--output nothing is rendered.")
     return parser
 
 
@@ -208,7 +220,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("the following arguments are required: --audio")
     args.save_only = False
 
-    if not args.dry_run:
+    args.analysis_only = args.dry_run or (bool(args.click) and not args.clips_dir and not args.output)
+    if not args.analysis_only:
         missing = [f for f, v in (("--clips-dir", args.clips_dir), ("--output", args.output)) if not v]
         if missing:
             parser.error(f"the following arguments are required: {', '.join(missing)}")
@@ -293,8 +306,10 @@ def main(argv: list[str] | None = None) -> int:
             f"BPM: {analysis['bpm']:.2f} | duration: {analysis['duration']:.2f}s | "
             f"segments: {analysis['clip_count']}"
         )
-        if args.dry_run:
-            interior = analysis["cut_points"][1:-1]
+        interior = analysis["cut_points"][1:-1]
+        if args.click:
+            print(f"Wrote click track {write_click_track(args.audio, interior, args.click)}")
+        if args.analysis_only:
             print(f"Cuts ({len(interior)}): " + ", ".join(f"{t:.3f}" for t in interior))
             return 0
         output = build_video(
@@ -307,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
             shuffle=args.shuffle,
             seed=args.seed,
             preview=args.preview,
+            cache_dir=args.cache_dir if args.cache else None,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
