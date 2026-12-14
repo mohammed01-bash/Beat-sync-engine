@@ -321,3 +321,62 @@ def test_clip_continuity_flags(monkeypatch):
 def test_invalid_min_clip_remain_rejected(value):
     with pytest.raises(SystemExit):
         parse_args(BASE + ["--min-clip-remain", value])
+
+
+def test_export_markers_with_dry_run(tmp_path, monkeypatch):
+    import json
+
+    cli, seen = _fake_analysis(monkeypatch)
+    monkeypatch.setattr(cli, "build_video", lambda *a, **k: (_ for _ in ()).throw(AssertionError("rendered")))
+    out = tmp_path / "markers"
+    assert cli.main(["--audio", "a.wav", "--dry-run", "--export-markers", str(out), "--fps", "25"]) == 0
+    assert seen["debug"] is True
+    data = json.loads((out / "markers.json").read_text())
+    assert [m["timecode"] for m in data["markers"]] == ["00:00:00:12", "00:00:01:06"]  # round(12.5) == 12, as in the renderer
+    assert (out / "timeline.fcpxml").exists() and (out / "markers.edl").exists()
+
+
+def test_export_markers_alone_needs_no_clips(tmp_path, monkeypatch):
+    cli, seen = _fake_analysis(monkeypatch)
+    monkeypatch.setattr(cli, "build_video", lambda *a, **k: (_ for _ in ()).throw(AssertionError("rendered")))
+    assert cli.main(["--audio", "a.wav", "--export-markers", str(tmp_path)]) == 0
+    assert seen["debug"] is True and (tmp_path / "markers.csv").exists()
+
+
+def test_export_markers_with_render(tmp_path, monkeypatch):
+    cli, _ = _fake_analysis(monkeypatch)
+    rendered = {}
+    monkeypatch.setattr(cli, "build_video", lambda cuts, **kw: rendered.update(kw) or kw["output_path"])
+    assert cli.main(BASE + ["--export-markers", str(tmp_path)]) == 0
+    assert rendered and (tmp_path / "markers.edl").exists()
+
+
+@pytest.mark.parametrize("tc", ["01:00:00:30", "1:00:00:00", "bad"])
+def test_invalid_timecode_start_rejected(tc):
+    with pytest.raises(SystemExit):
+        parse_args(BASE + ["--timecode-start", tc])
+
+
+def test_timecode_start_validated_against_fps():
+    assert parse_args(BASE + ["--timecode-start", "01:00:00:29"]).timecode_start == "01:00:00:29"
+    with pytest.raises(SystemExit):
+        parse_args(BASE + ["--fps", "25", "--timecode-start", "01:00:00:29"])
+
+
+def test_export_markers_drops_mode_end_to_end(tmp_path):
+    """Real analyzer on a build-up + kick-drop track: drop section exported as a marker."""
+    import csv
+
+    import main as cli
+    from tests.test_audio_analyzer import _drop_track
+
+    audio = _drop_track(tmp_path / "drop.wav")
+    out = tmp_path / "m"
+    assert cli.main(["--audio", audio, "--mode", "drops", "--dry-run", "--export-markers", str(out)]) == 0
+    with open(out / "markers.csv", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    types = [r["type"] for r in rows]
+    assert "drop_start" in types and "drop_end" in types and "cut" in types
+    start = float(next(r for r in rows if r["type"] == "drop_start")["time_s"])
+    assert abs(start - 8.0) <= 0.1
+    assert all(r["level_db"] for r in rows if r["type"] == "cut")

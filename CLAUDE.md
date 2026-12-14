@@ -11,3 +11,4 @@
 - **Proxy cache:** renders read clips from `.cache/proxies/` (git-ignored). Delete that folder to force re-encoding; tests must pass an explicit `tmp_path` cache dir.
 - **Fast sync checks:** prefer `--dry-run` or `--click FILE.wav` over rendering when tuning cut parameters.
 - **Clip planning:** `plan_segments` defaults to continuity (cursor continues across visits); `--restart-clips` keeps the previous round-robin behavior, which the older tests in `tests/test_video_builder.py` pin with `restart_clips=True`.
+- **Marker export:** `src/marker_export.py` must stay frame-consistent with the renderer (`round(t * fps)`); tests parse the FCPXML with `xml.etree` and check rational times are on frame boundaries.
