@@ -1,0 +1,6 @@
+# Tuned for input/Why20sec.mp3 (beats mode, ~175 BPM).
+mode: beats
+start-bpm: 175
+min-level-db: -12.7
+beat-offset: -0.06
+seed: 42

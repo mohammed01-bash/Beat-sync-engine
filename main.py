@@ -5,6 +5,9 @@ from __future__ import annotations
 import argparse
 import math
 import sys
+from pathlib import Path
+
+import yaml
 
 from src.audio_analyzer import (
     DEFAULT_MIN_LEVEL_DB,
@@ -18,11 +21,29 @@ from src.audio_analyzer import (
 from src.video_builder import SUPPORTED_RESOLUTIONS, build_video
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+# Options never read from or written to a preset (the preset machinery itself).
+PRESET_META_KEYS = ("help", "preset", "save_preset")
+# Per-run inputs/outputs: a preset may set them, but --save-preset leaves them out
+# so a saved preset holds only tuning options and can be reused across songs.
+PRESET_RUN_KEYS = ("audio", "clips_dir", "output", "dry_run")
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Cut and assemble video clips synchronized to the beats of an audio track."
+        description="Cut and assemble video clips synchronized to the beats of an audio track.",
+        epilog="Presets: --preset FILE.yaml loads any of the options above (keys are the flag "
+               "names without '--', e.g. 'start-bpm: 175' or 'shuffle: true'); flags given on "
+               "the command line override the preset. --save-preset FILE.yaml writes the "
+               "current tuning options (everything except --audio/--clips-dir/--output/"
+               "--dry-run and the preset flags).",
     )
-    parser.add_argument("--audio", required=True, help="Path to the audio track.")
+    parser.add_argument("--preset", metavar="FILE.yaml",
+                        help="Load options from a YAML preset (e.g. presets/why20sec.yaml); "
+                             "explicit command-line flags override it.")
+    parser.add_argument("--save-preset", metavar="FILE.yaml",
+                        help="Write the current options (preset + flags) to a YAML preset. "
+                             "Without --audio it only saves and exits.")
+    parser.add_argument("--audio", help="Path to the audio track (required unless only --save-preset).")
     parser.add_argument("--clips-dir", help="Directory containing .mp4/.mov/.mkv/.webm clips "
                                             "(required unless --dry-run).")
     parser.add_argument("--output", help="Path of the output MP4 file (required unless --dry-run).")
@@ -47,7 +68,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="spikes/drops modes: drop candidates whose normalized 20-150 Hz "
                              "level (debug 'Bass', 0.0-1.0) is below this value; above 0 also makes "
                              "drops mode check every beat outside drops (default: 0.0).")
-    parser.add_argument("--snares", action="store_true",
+    parser.add_argument("--snares", action=argparse.BooleanOptionalAction, default=False,
                         help="spikes mode: besides --min-bass kicks, also keep snare-like candidates "
                              "(level >= --snare-min-db, bass within --snare-bass-min..--snare-bass-max).")
     parser.add_argument("--snare-min-db", type=float, default=DEFAULT_SNARE_MIN_DB,
@@ -78,22 +99,114 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Drop beats whose onset strength, normalized to the track's peak "
                              "(0.0-1.0), is below this value so quiet passages hold the "
                              "current clip (default: 0.0, keep all beats).")
-    parser.add_argument("--debug", action="store_true",
+    parser.add_argument("--debug", action=argparse.BooleanOptionalAction, default=False,
                         help="Print one row per candidate cut: time, gap, level, onset, bass, kept.")
-    parser.add_argument("--dry-run", action="store_true",
+    parser.add_argument("--dry-run", action=argparse.BooleanOptionalAction, default=False,
                         help="Analyze only: print the debug table and cut times, render nothing.")
-    parser.add_argument("--preview", action="store_true",
+    parser.add_argument("--preview", action=argparse.BooleanOptionalAction, default=False,
                         help="Fast low-quality render: 480p short side, x264 ultrafast preset.")
     parser.add_argument("--start-bpm", type=float, default=None,
                         help="Initial tempo estimate for the beat tracker (default: librosa's 120).")
     parser.add_argument("--resolution", choices=SUPPORTED_RESOLUTIONS, default="1920x1080",
                         help="Output resolution (default: 1920x1080).")
     parser.add_argument("--fps", type=int, default=30, help="Output frame rate (default: 30).")
-    parser.add_argument("--shuffle", action="store_true",
+    parser.add_argument("--shuffle", action=argparse.BooleanOptionalAction, default=False,
                         help="Shuffle the clip playlist order (each clip still plays sequentially).")
     parser.add_argument("--seed", type=int, default=None,
                         help="Random seed for a reproducible shuffled playlist (implies --shuffle).")
+    return parser
+
+
+def _preset_actions(parser: argparse.ArgumentParser) -> dict[str, argparse.Action]:
+    return {a.dest: a for a in parser._actions if a.dest not in PRESET_META_KEYS}
+
+
+def _is_bool_action(action: argparse.Action) -> bool:
+    return isinstance(action, argparse.BooleanOptionalAction)
+
+
+def load_preset(path: str, parser: argparse.ArgumentParser) -> dict:
+    """Read a YAML preset and return ``{dest: value}`` converted like CLI values.
+
+    Keys may be written as flag names (``start-bpm``, ``--start-bpm``) or dest
+    names (``start_bpm``). Unknown keys, wrong types and invalid choices are
+    reported through ``parser.error``.
+    """
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        parser.error(f"--preset: file not found: {path}")
+    except yaml.YAMLError as exc:
+        parser.error(f"--preset {path}: invalid YAML: {exc}")
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        parser.error(f"--preset {path}: expected a mapping of option: value")
+
+    actions = _preset_actions(parser)
+    values: dict = {}
+    for raw_key, value in data.items():
+        dest = str(raw_key).strip().lstrip("-").replace("-", "_")
+        action = actions.get(dest)
+        if action is None:
+            parser.error(f"--preset {path}: unknown option {raw_key!r}")
+        flag = action.option_strings[0]
+        if _is_bool_action(action):
+            if not isinstance(value, bool):
+                parser.error(f"--preset {path}: {flag} must be true or false, got {value!r}")
+        elif value is not None:
+            if isinstance(value, (bool, list, dict)):
+                parser.error(f"--preset {path}: invalid value for {flag}: {value!r}")
+            if action.type is int and isinstance(value, float) and not value.is_integer():
+                parser.error(f"--preset {path}: {flag} must be an integer, got {value!r}")
+            convert = action.type or str
+            try:
+                value = convert(value) if not isinstance(value, str) else convert(value.strip())
+            except (TypeError, ValueError):
+                parser.error(f"--preset {path}: invalid value for {flag}: {value!r}")
+            if action.choices is not None and value not in action.choices:
+                parser.error(f"--preset {path}: {flag} must be one of "
+                             f"{', '.join(map(str, action.choices))}, got {value!r}")
+        values[dest] = value
+    return values
+
+
+def preset_values(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict:
+    """Options written by ``--save-preset``: tuning options in flag order, ``None`` left out."""
+    out = {}
+    for dest, action in _preset_actions(parser).items():
+        if dest in PRESET_RUN_KEYS:
+            continue
+        value = getattr(args, dest, None)
+        if value is not None:
+            out[action.option_strings[0].lstrip("-")] = value
+    return out
+
+
+def save_preset(path: str, args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(yaml.safe_dump(preset_values(args, parser), sort_keys=False), encoding="utf-8")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    if argv is None:
+        argv = sys.argv[1:]
+    parser = build_parser()
+    pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    pre.add_argument("--preset")
+    known, _ = pre.parse_known_args(argv)
+    if known.preset:
+        # Preset values become parser defaults, so any flag given explicitly wins.
+        parser.set_defaults(**load_preset(known.preset, parser))
     args = parser.parse_args(argv)
+
+    if not args.audio:
+        if args.save_preset:
+            args.save_only = True
+            return args
+        parser.error("the following arguments are required: --audio")
+    args.save_only = False
 
     if not args.dry_run:
         missing = [f for f, v in (("--clips-dir", args.clips_dir), ("--output", args.output)) if not v]
@@ -148,6 +261,11 @@ def format_debug_table(rows: list[dict]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.save_preset:
+        save_preset(args.save_preset, args, build_parser())
+        print(f"Saved preset {args.save_preset}")
+        if args.save_only:
+            return 0
     try:
         analysis = analyze_beats(
             args.audio,
