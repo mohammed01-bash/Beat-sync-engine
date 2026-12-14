@@ -305,3 +305,19 @@ def test_preset_can_disable_cache_and_flag_reenables(tmp_path, monkeypatch):
     preset.write_text("cache: false\n")
     assert parse_args(BASE + ["--preset", str(preset)]).cache is False
     assert parse_args(BASE + ["--preset", str(preset), "--cache"]).cache is True
+
+
+def test_clip_continuity_flags(monkeypatch):
+    cli, _ = _fake_analysis(monkeypatch)
+    seen = {}
+    monkeypatch.setattr(cli, "build_video", lambda cuts, **kw: seen.update(kw) or kw["output_path"])
+    assert cli.main(BASE) == 0
+    assert seen["restart_clips"] is False and seen["min_clip_remain"] == 0.3
+    assert cli.main(BASE + ["--restart-clips", "--min-clip-remain", "0"]) == 0
+    assert seen["restart_clips"] is True and seen["min_clip_remain"] == 0.0
+
+
+@pytest.mark.parametrize("value", ["-0.1", "nan", "inf"])
+def test_invalid_min_clip_remain_rejected(value):
+    with pytest.raises(SystemExit):
+        parse_args(BASE + ["--min-clip-remain", value])

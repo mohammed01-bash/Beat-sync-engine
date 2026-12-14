@@ -10,3 +10,4 @@
 - **Testing media:** never commit media (`input/`, `output/`, `*.mp3`, `*.mp4`); tests generate tiny synthetic audio/clips in `tmp_path`.
 - **Proxy cache:** renders read clips from `.cache/proxies/` (git-ignored). Delete that folder to force re-encoding; tests must pass an explicit `tmp_path` cache dir.
 - **Fast sync checks:** prefer `--dry-run` or `--click FILE.wav` over rendering when tuning cut parameters.
+- **Clip planning:** `plan_segments` defaults to continuity (cursor continues across visits); `--restart-clips` keeps the previous round-robin behavior, which the older tests in `tests/test_video_builder.py` pin with `restart_clips=True`.

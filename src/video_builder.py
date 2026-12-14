@@ -208,6 +208,9 @@ class SegmentPlan:
     loop: bool
 
 
+DEFAULT_MIN_CLIP_REMAIN = 0.3  # continuity: skip clips with less than this left (seconds)
+
+
 def plan_segments(
     frame_marks: list[int],
     clips: list[Path],
@@ -215,50 +218,124 @@ def plan_segments(
     fps: int,
     shuffle: bool = False,
     rng: random.Random | None = None,
+    restart_clips: bool = False,
+    min_clip_remain: float = DEFAULT_MIN_CLIP_REMAIN,
 ) -> list[SegmentPlan]:
     """Assign clips and in-clip start offsets to each beat interval.
 
-    Clips are used round-robin from a playlist (shuffled when ``shuffle`` is
-    true, re-shuffled each time the playlist is exhausted). Every clip keeps
-    its own playback cursor, so returning to a clip continues where it left
-    off instead of jumping around:
+    Clips come from a playlist (shuffled when ``shuffle`` is true, re-shuffled
+    each time the playlist wraps). Every clip keeps its own playback cursor
+    (starting at ``0.0``), so returning to a clip continues where it stopped.
 
-    * if the rest of the clip covers the segment, slice ``[cursor, cursor + d]``
-      and advance the cursor by ``d``;
-    * else if the whole clip is at least ``d`` long, restart from ``0.0`` and
-      set the cursor to ``d``;
-    * otherwise the clip is shorter than ``d`` and is looped to fill it.
+    Continuity (default): for a slot of ``d`` seconds, walk the playlist from
+    the next position and take the first clip whose remaining part
+    ``duration - cursor`` is ``>= d`` and ``>= min_clip_remain``; slice
+    ``[cursor, cursor + d]`` and advance its cursor. Clips that can't serve
+    the slot are skipped (the walk continues after the chosen clip next
+    time). When no clip has enough left, every clip is used up: the cursors
+    wrap to ``0.0`` and the walk is repeated (the clip that just played keeps
+    its cursor, see below). If even a full clip can't cover
+    ``d``, the clip at the playlist position is looped from ``0.0`` (cursors
+    untouched). With more than one clip, the clip that just played is never
+    picked for the next slot (continuing it would hide the cut): when all
+    other clips are used up they wrap to ``0.0`` while it keeps its cursor;
+    it is reused only if no other clip is long enough even from the start; after a reshuffle, the new
+    playlist never starts with it.
+
+    ``restart_clips=True`` is the previous behavior: strict round-robin; a
+    clip whose rest is too short restarts from ``0.0`` (cursor set to ``d``)
+    and clips shorter than ``d`` are looped. ``min_clip_remain`` is unused.
     """
     if not clips:
         raise ValueError("clips must not be empty")
+    if not (min_clip_remain >= 0 and min_clip_remain != float("inf")):
+        raise ValueError("min_clip_remain must be a finite number >= 0")
     rng = rng or random.Random()
     order = list(clips)
     if shuffle:
         rng.shuffle(order)
     cursors = {clip: 0.0 for clip in clips}
+    n = len(order)
 
     plans: list[SegmentPlan] = []
+    if restart_clips:
+        for index, (start_frame, end_frame) in enumerate(zip(frame_marks[:-1], frame_marks[1:])):
+            frames = end_frame - start_frame
+            if frames <= 0:
+                continue
+            if index > 0 and index % n == 0 and shuffle:
+                rng.shuffle(order)
+            clip = order[index % n]
+            seg_duration = frames / fps
+            clip_duration = durations[clip]
+            offset = cursors[clip]
+
+            if clip_duration - offset >= seg_duration - _EPS:
+                start, loop = offset, False
+                cursors[clip] = offset + seg_duration
+            elif clip_duration >= seg_duration - _EPS:
+                start, loop = 0.0, False
+                cursors[clip] = seg_duration
+            else:
+                start, loop = 0.0, True
+                cursors[clip] = 0.0
+            plans.append(SegmentPlan(index, clip, start, frames, loop))
+        return plans
+
+    def fits(clip: Path, cursor: float, need: float) -> bool:
+        left = durations[clip] - cursor
+        return left >= need - _EPS and left >= min_clip_remain - _EPS
+
+    def find(pos: int, need: float, from_start: bool, exclude: Path | None) -> int | None:
+        for step in range(n):
+            slot = (pos + step) % n
+            clip = order[slot]
+            if clip != exclude and fits(clip, 0.0 if from_start else cursors[clip], need):
+                return slot
+        return None
+
+    def wrap_around(keep: Path | None) -> None:
+        for clip in cursors:
+            if clip != keep:
+                cursors[clip] = 0.0
+
+    pos = 0
+    last: Path | None = None
     for index, (start_frame, end_frame) in enumerate(zip(frame_marks[:-1], frame_marks[1:])):
         frames = end_frame - start_frame
         if frames <= 0:
             continue
-        if index > 0 and index % len(order) == 0 and shuffle:
-            rng.shuffle(order)
-        clip = order[index % len(order)]
         seg_duration = frames / fps
-        clip_duration = durations[clip]
-        offset = cursors[clip]
+        # The clip that just played is avoided: continuing it would hide the cut.
+        avoid = last if n > 1 else None
+        slot = find(pos, seg_duration, False, avoid)
+        if slot is None and find(pos, seg_duration, True, avoid) is not None:
+            wrap_around(keep=avoid)  # every other clip is used up
+            slot = find(pos, seg_duration, False, avoid)
+        if slot is None and avoid is not None:  # only the previous clip can serve the slot
+            slot = find(pos, seg_duration, False, None)
+            if slot is None and find(pos, seg_duration, True, None) is not None:
+                wrap_around(keep=None)
+                slot = find(pos, seg_duration, False, None)
 
-        if clip_duration - offset >= seg_duration - _EPS:
-            start, loop = offset, False
-            cursors[clip] = offset + seg_duration
-        elif clip_duration >= seg_duration - _EPS:
-            start, loop = 0.0, False
-            cursors[clip] = seg_duration
-        else:
+        if slot is None:  # no clip is long enough even from the start: loop one
+            slot = pos
+            clip = order[slot]
             start, loop = 0.0, True
-            cursors[clip] = 0.0
+        else:
+            clip = order[slot]
+            start, loop = cursors[clip], False
+            cursors[clip] = start + seg_duration
         plans.append(SegmentPlan(index, clip, start, frames, loop))
+        last = clip
+
+        pos = slot + 1
+        if pos >= n:
+            pos = 0
+            if shuffle:
+                rng.shuffle(order)
+                if n > 1 and order[0] == last:  # no back-to-back repeat across a reshuffle
+                    order[0], order[-1] = order[-1], order[0]
     return plans
 
 
@@ -273,13 +350,16 @@ def build_video(
     seed: int | None = None,
     preview: bool = False,
     cache_dir: str | Path | None = None,
+    restart_clips: bool = False,
+    min_clip_remain: float = DEFAULT_MIN_CLIP_REMAIN,
 ) -> str:
     """Assemble a beat-synced video.
 
     One segment is rendered per interval between consecutive ``cut_points``.
     Segment lengths are quantized to whole frames from absolute cut times so
-    drift never accumulates. Clips are used round-robin and each clip is
-    played sequentially through a per-clip cursor (see ``plan_segments``).
+    drift never accumulates. Each clip is played sequentially through a
+    per-clip cursor that continues across visits (``restart_clips`` and
+    ``min_clip_remain``: see ``plan_segments``).
     The playlist order is shuffled when ``shuffle`` is set or a ``seed`` is
     given. ``preview`` renders at 480p (short side) with the x264
     ``ultrafast`` preset. MP3/AAC audio is muxed unchanged (no re-encode);
@@ -312,6 +392,7 @@ def build_video(
     plans = plan_segments(
         frame_marks, clips, durations, fps,
         shuffle=shuffle or seed is not None, rng=rng,
+        restart_clips=restart_clips, min_clip_remain=min_clip_remain,
     )
     output = Path(output_path)
     output.parent.mkdir(parents=True, exist_ok=True)

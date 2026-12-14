@@ -19,7 +19,12 @@ from src.audio_analyzer import (
     analyze_beats,
 )
 from src.click_track import write_click_track
-from src.video_builder import DEFAULT_CACHE_DIR, SUPPORTED_RESOLUTIONS, build_video
+from src.video_builder import (
+    DEFAULT_CACHE_DIR,
+    DEFAULT_MIN_CLIP_REMAIN,
+    SUPPORTED_RESOLUTIONS,
+    build_video,
+)
 
 
 # Options never read from or written to a preset (the preset machinery itself).
@@ -116,6 +121,15 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Shuffle the clip playlist order (each clip still plays sequentially).")
     parser.add_argument("--seed", type=int, default=None,
                         help="Random seed for a reproducible shuffled playlist (implies --shuffle).")
+    parser.add_argument("--restart-clips", action=argparse.BooleanOptionalAction, default=False,
+                        help="Previous clip behavior: strict round-robin, a clip whose rest is too "
+                             "short restarts from 0. Default: continuity, i.e. each clip continues "
+                             "where it stopped and clips with too little left are skipped until "
+                             "every clip is used up, then all start from 0 again.")
+    parser.add_argument("--min-clip-remain", type=float, default=DEFAULT_MIN_CLIP_REMAIN,
+                        help="Continuity: skip a clip when less than this many seconds of it are "
+                             f"left, even if the segment would fit (default: {DEFAULT_MIN_CLIP_REMAIN}; "
+                             "unused with --restart-clips).")
     parser.add_argument("--cache", action=argparse.BooleanOptionalAction, default=True,
                         help="Transcode each clip once to a proxy at the output size/fps "
                              "(480p with --preview) and render from it; proxies are reused while "
@@ -251,6 +265,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--double-hit-interval must be >= 0")
     if args.min_level_db is not None and not math.isfinite(args.min_level_db):
         parser.error("--min-level-db must be a finite number")
+    if not (math.isfinite(args.min_clip_remain) and args.min_clip_remain >= 0):
+        parser.error("--min-clip-remain must be a finite number >= 0")
     if args.fps <= 0:
         parser.error("--fps must be > 0")
     return args
@@ -323,6 +339,8 @@ def main(argv: list[str] | None = None) -> int:
             seed=args.seed,
             preview=args.preview,
             cache_dir=args.cache_dir if args.cache else None,
+            restart_clips=args.restart_clips,
+            min_clip_remain=args.min_clip_remain,
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
