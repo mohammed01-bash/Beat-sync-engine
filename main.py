@@ -1,0 +1,201 @@
+"""Command-line entry point for the beat-sync video engine."""
+
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+
+from src.audio_analyzer import (
+    DEFAULT_MIN_LEVEL_DB,
+    DEFAULT_SNARE_AFTER_MAX,
+    DEFAULT_SNARE_AFTER_MIN,
+    DEFAULT_SNARE_BASS_MAX,
+    DEFAULT_SNARE_BASS_MIN,
+    DEFAULT_SNARE_MIN_DB,
+    analyze_beats,
+)
+from src.video_builder import SUPPORTED_RESOLUTIONS, build_video
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Cut and assemble video clips synchronized to the beats of an audio track."
+    )
+    parser.add_argument("--audio", required=True, help="Path to the audio track.")
+    parser.add_argument("--clips-dir", help="Directory containing .mp4/.mov/.mkv/.webm clips "
+                                            "(required unless --dry-run).")
+    parser.add_argument("--output", help="Path of the output MP4 file (required unless --dry-run).")
+    parser.add_argument("--mode", choices=["beats", "spikes", "drops"], default="beats",
+                        help="'beats' cuts on the tempo grid; 'spikes' cuts on the loudest "
+                             "acoustic transients for fast-paced edits; 'drops' detects drop "
+                             "sections from 20-150 Hz bass loudness and cuts every 4 beats "
+                             "outside drops, every half-beat inside them (default: beats).")
+    parser.add_argument("--beat-step", type=int, default=1,
+                        help="Cut on every Nth beat (default: 1; unused in spikes and drops modes).")
+    parser.add_argument("--min-interval", type=float, default=None,
+                        help="Minimum segment length in seconds, applied exactly as given "
+                             "(any value >= 0, including 0). Default: 0.0 in beats/spikes mode; "
+                             "in drops mode 0.25 outside drops and 0.12 inside.")
+    parser.add_argument("--min-level-db", type=float, default=None,
+                        help="Drop candidate cuts (drop-start hard cuts included) whose peak "
+                             "level (max |sample| within +/-30 ms, dBFS; debug 'Level(dB)') is "
+                             f"below this value. Default: {DEFAULT_MIN_LEVEL_DB} in spikes/drops "
+                             "modes; off in beats mode, which gates only when it is passed. Passing "
+                             "it explicitly makes drops mode check every beat outside drops.")
+    parser.add_argument("--min-bass", type=float, default=0.0,
+                        help="spikes/drops modes: drop candidates whose normalized 20-150 Hz "
+                             "level (debug 'Bass', 0.0-1.0) is below this value; above 0 also makes "
+                             "drops mode check every beat outside drops (default: 0.0).")
+    parser.add_argument("--snares", action="store_true",
+                        help="spikes mode: besides --min-bass kicks, also keep snare-like candidates "
+                             "(level >= --snare-min-db, bass within --snare-bass-min..--snare-bass-max).")
+    parser.add_argument("--snare-min-db", type=float, default=DEFAULT_SNARE_MIN_DB,
+                        help=f"--snares: minimum peak level in dBFS (default: {DEFAULT_SNARE_MIN_DB}).")
+    parser.add_argument("--snare-bass-min", type=float, default=DEFAULT_SNARE_BASS_MIN,
+                        help=f"--snares: lower normalized bass bound, 0.0-1.0 (default: {DEFAULT_SNARE_BASS_MIN}).")
+    parser.add_argument("--snare-bass-max", type=float, default=DEFAULT_SNARE_BASS_MAX,
+                        help=f"--snares: upper normalized bass bound, 0.0-1.0 (default: {DEFAULT_SNARE_BASS_MAX}).")
+    parser.add_argument("--snare-after-min", type=float, default=DEFAULT_SNARE_AFTER_MIN,
+                        help="--snares: also keep one snare per kept kick, the strongest candidate "
+                             "this many seconds or more after it (level >= --snare-min-db, bass "
+                             f"ignored, bypasses --min-interval) (default: {DEFAULT_SNARE_AFTER_MIN}).")
+    parser.add_argument("--snare-after-max", type=float, default=DEFAULT_SNARE_AFTER_MAX,
+                        help=f"--snares: end of the timing window after a kept kick, seconds "
+                             f"(default: {DEFAULT_SNARE_AFTER_MAX}).")
+    parser.add_argument("--double-hit-interval", type=float, default=None,
+                        help="spikes mode: keep both of two kicks (candidates passing --min-bass) "
+                             "closer than --min-interval when at least this far apart; the second "
+                             "is reported as 'double hit' (default: --min-interval, i.e. off).")
+    parser.add_argument("--target", choices=["full", "bass"], default="full",
+                        help="spikes mode: 'full' takes candidates from full-band percussive "
+                             "onsets; 'bass' from onsets of the 20-150 Hz band only, so vocals "
+                             "and hi-hats don't create candidates (default: full).")
+    parser.add_argument("--beat-offset", type=float, default=0.0,
+                        help="Shift interior cut points by this many seconds; negative cuts "
+                             "before the beat, e.g. -0.04 (default: 0.0).")
+    parser.add_argument("--min-energy", type=float, default=0.0,
+                        help="Drop beats whose onset strength, normalized to the track's peak "
+                             "(0.0-1.0), is below this value so quiet passages hold the "
+                             "current clip (default: 0.0, keep all beats).")
+    parser.add_argument("--debug", action="store_true",
+                        help="Print one row per candidate cut: time, gap, level, onset, bass, kept.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Analyze only: print the debug table and cut times, render nothing.")
+    parser.add_argument("--preview", action="store_true",
+                        help="Fast low-quality render: 480p short side, x264 ultrafast preset.")
+    parser.add_argument("--start-bpm", type=float, default=None,
+                        help="Initial tempo estimate for the beat tracker (default: librosa's 120).")
+    parser.add_argument("--resolution", choices=SUPPORTED_RESOLUTIONS, default="1920x1080",
+                        help="Output resolution (default: 1920x1080).")
+    parser.add_argument("--fps", type=int, default=30, help="Output frame rate (default: 30).")
+    parser.add_argument("--shuffle", action="store_true",
+                        help="Shuffle the clip playlist order (each clip still plays sequentially).")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Random seed for a reproducible shuffled playlist (implies --shuffle).")
+    args = parser.parse_args(argv)
+
+    if not args.dry_run:
+        missing = [f for f, v in (("--clips-dir", args.clips_dir), ("--output", args.output)) if not v]
+        if missing:
+            parser.error(f"the following arguments are required: {', '.join(missing)}")
+    if args.beat_step < 1:
+        parser.error("--beat-step must be >= 1")
+    if args.min_interval is not None and args.min_interval < 0:
+        parser.error("--min-interval must be >= 0")
+    if not 0.0 <= args.min_energy <= 1.0:
+        parser.error("--min-energy must be between 0.0 and 1.0")
+    if args.start_bpm is not None and args.start_bpm <= 0:
+        parser.error("--start-bpm must be > 0")
+    if not 0.0 <= args.min_bass <= 1.0:
+        parser.error("--min-bass must be between 0.0 and 1.0")
+    if not math.isfinite(args.snare_min_db):
+        parser.error("--snare-min-db must be a finite number")
+    if not (0.0 <= args.snare_bass_min <= 1.0 and 0.0 <= args.snare_bass_max <= 1.0):
+        parser.error("--snare-bass-min and --snare-bass-max must be between 0.0 and 1.0")
+    if args.snare_bass_min > args.snare_bass_max:
+        parser.error("--snare-bass-min must be <= --snare-bass-max")
+    if not (math.isfinite(args.snare_after_min) and math.isfinite(args.snare_after_max)
+            and args.snare_after_min >= 0):
+        parser.error("--snare-after-min and --snare-after-max must be finite and >= 0")
+    if args.snare_after_min > args.snare_after_max:
+        parser.error("--snare-after-min must be <= --snare-after-max")
+    if args.double_hit_interval is not None and not (
+            math.isfinite(args.double_hit_interval) and args.double_hit_interval >= 0):
+        parser.error("--double-hit-interval must be >= 0")
+    if args.min_level_db is not None and not math.isfinite(args.min_level_db):
+        parser.error("--min-level-db must be a finite number")
+    if args.fps <= 0:
+        parser.error("--fps must be > 0")
+    return args
+
+
+def format_debug_table(rows: list[dict]) -> str:
+    """Render analyze_beats debug rows as a fixed-width text table."""
+    header = f"{'Time':>9} | {'Gap':>7} | {'Level(dB)':>9} | {'Onset':>6} | {'Bass':>6} | Kept"
+    lines = [header, "-" * len(header)]
+    for r in rows:
+        if r["kept"]:
+            kept = f"yes ({r['reason']})" if r["reason"] else "yes"
+        else:
+            kept = f"no ({r['reason']})"
+        lines.append(
+            f"{r['time']:9.3f} | {r['gap']:7.3f} | {r['level_db']:9.2f} | "
+            f"{r['onset']:6.3f} | {r['bass']:6.3f} | {kept}"
+        )
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        analysis = analyze_beats(
+            args.audio,
+            beat_step=args.beat_step,
+            min_interval=args.min_interval,
+            beat_offset=args.beat_offset,
+            min_energy=args.min_energy,
+            start_bpm=args.start_bpm,
+            mode=args.mode,
+            min_level_db=args.min_level_db,
+            debug=args.debug or args.dry_run,
+            target=args.target,
+            min_bass=args.min_bass,
+            snares=args.snares,
+            snare_min_db=args.snare_min_db,
+            snare_bass_min=args.snare_bass_min,
+            snare_bass_max=args.snare_bass_max,
+            double_hit_interval=args.double_hit_interval,
+            snare_after_min=args.snare_after_min,
+            snare_after_max=args.snare_after_max,
+        )
+        if args.debug or args.dry_run:
+            print(format_debug_table(analysis.get("debug", [])))
+        print(
+            f"BPM: {analysis['bpm']:.2f} | duration: {analysis['duration']:.2f}s | "
+            f"segments: {analysis['clip_count']}"
+        )
+        if args.dry_run:
+            interior = analysis["cut_points"][1:-1]
+            print(f"Cuts ({len(interior)}): " + ", ".join(f"{t:.3f}" for t in interior))
+            return 0
+        output = build_video(
+            analysis["cut_points"],
+            clips_dir=args.clips_dir,
+            audio_path=args.audio,
+            output_path=args.output,
+            resolution=args.resolution,
+            fps=args.fps,
+            shuffle=args.shuffle,
+            seed=args.seed,
+            preview=args.preview,
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Wrote {output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,658 @@
+"""Beat detection and cut-point generation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import librosa
+import numpy as np
+
+MODES = ("beats", "spikes", "drops")
+TARGETS = ("full", "bass")
+HOP_LENGTH = 512
+
+# Peak-picking windows (in onset-envelope frames) for spike detection.
+SPIKE_PEAK_PICK = {"pre_max": 3, "post_max": 3, "pre_avg": 10, "post_avg": 10, "delta": 0.05, "wait": 1}
+
+# Drop-section detection on the smoothed 20-150 Hz bass loudness curve.
+DROP_BAND_HZ = (20.0, 150.0)
+DROP_SMOOTH_SECONDS = 3.0  # ~1.5 bars at 120 BPM
+DROP_HIGH_THRESHOLD = 0.6  # normalized level a drop must reach and hold
+DROP_MIN_JUMP = 0.35  # rise over the quietest point of the preceding build-up
+DROP_LOOKBACK_SECONDS = 8.0  # how far back to search for the build-up
+DROP_MIN_SECONDS = 2.0  # shorter elevated passages are not drops
+
+# Peak-level gate for spikes/drops candidates.
+DEFAULT_MIN_LEVEL_DB = -4.0
+DEFAULT_SNARE_MIN_DB = -2.0  # --snares: minimum peak level (dBFS)
+DEFAULT_SNARE_BASS_MIN = 0.18  # --snares: normalized bass band, lower bound
+DEFAULT_SNARE_BASS_MAX = 0.35  # --snares: normalized bass band, upper bound
+DEFAULT_SNARE_AFTER_MIN = 0.14  # --snares: timing window after a kept kick, lower bound (s)
+DEFAULT_SNARE_AFTER_MAX = 0.23  # --snares: timing window after a kept kick, upper bound (s)
+SNARE_AFTER_TAG = "snare after kick"
+LEVEL_WINDOW_SECONDS = 0.03  # +/- window around each candidate for its peak |y|
+LEVEL_FLOOR_DB = -120.0  # reported level for digital silence
+
+# STFT used for the 20-150 Hz bass band (no mel filterbank).
+BASS_N_FFT = 2048
+
+# Section-adaptive pacing for ``mode="drops"``.
+DROP_SLOW_BEAT_STEP = 4  # outside drops: cut every 4 beats
+DROP_FAST_BEAT_STEP = 0.5  # inside drops: cut every half-beat
+DROP_OUTSIDE_MIN_INTERVAL = 0.25
+DROP_INSIDE_MIN_INTERVAL = 0.12
+
+
+@dataclass
+class _Candidate:
+    """A potential cut. ``time`` is the detection time (before ``beat_offset``)."""
+
+    time: float
+    onset: float = 0.0  # onset strength normalized to the track's peak
+    level_db: float = LEVEL_FLOOR_DB  # peak |y| in dBFS within +/- LEVEL_WINDOW_SECONDS
+    bass: float = 0.0  # raw 20-150 Hz STFT magnitude normalized to the track's peak
+    gap: float = 0.0  # minimum spacing from the previous kept cut
+    hard: bool = False  # drop-start cut: kept if it passes min_level_db, evicts closer soft cuts
+    energy_gated: bool = True  # subject to min_energy (never for hard cuts)
+    reason: str | None = None  # None = kept, else why it was dropped
+    tag: str | None = None  # why a kept candidate was kept by a secondary rule (e.g. "snare")
+    cut_time: float = 0.0  # time after beat_offset
+
+
+def _onset_envelope(y_percussive: np.ndarray, sr: int) -> np.ndarray:
+    """Full-spectrum onset strength of the percussive component."""
+    return librosa.onset.onset_strength(y=y_percussive, sr=sr, hop_length=HOP_LENGTH)
+
+
+def _global_normalize(onset_env: np.ndarray) -> np.ndarray:
+    """Divide by the global peak; silent audio (all zeros) stays all zeros."""
+    if onset_env.size == 0:
+        return onset_env.astype(float)
+    return onset_env / (float(onset_env.max()) + 1e-8)
+
+
+def _peak_levels_db(y: np.ndarray, sr: int, times) -> np.ndarray:
+    """``20*log10(max |y|)`` within +/- ``LEVEL_WINDOW_SECONDS`` of each time (floored)."""
+    times = np.asarray(times, dtype=float)
+    out = np.full(times.size, LEVEL_FLOOR_DB)
+    if y.size == 0:
+        return out
+    half = int(round(LEVEL_WINDOW_SECONDS * sr))
+    abs_y = np.abs(y)
+    floor = 10.0 ** (LEVEL_FLOOR_DB / 20.0)
+    for i, t in enumerate(times):
+        c = int(round(t * sr))
+        lo, hi = max(c - half, 0), min(c + half + 1, y.size)
+        if hi > lo:
+            out[i] = 20.0 * np.log10(max(float(abs_y[lo:hi].max()), floor))
+    return out
+
+
+def _bass_band(y: np.ndarray, sr: int) -> np.ndarray:
+    """Frame-level 20-150 Hz magnitude from STFT bins (``HOP_LENGTH`` frames, no mel filterbank)."""
+    n_fft = min(BASS_N_FFT, max(16, 2 ** int(np.floor(np.log2(max(y.size, 16))))))
+    spec = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=HOP_LENGTH))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    low, high = DROP_BAND_HZ
+    mask = (freqs >= low) & (freqs <= high)
+    if not mask.any():  # resolution too coarse: use the first non-DC bin
+        mask[min(1, freqs.size - 1)] = True
+    return np.sqrt(np.mean(spec[mask] ** 2, axis=0))
+
+
+def _bass_onset_envelope(y_percussive: np.ndarray, sr: int) -> np.ndarray:
+    """Onset strength of the percussive 20-150 Hz STFT bins only (no mel filterbank).
+
+    Spectral flux of the log-magnitude bass bins, so vocals and hi-hats above
+    150 Hz cannot create onsets.
+    """
+    n_fft = min(BASS_N_FFT, max(16, 2 ** int(np.floor(np.log2(max(y_percussive.size, 16))))))
+    spec = np.abs(librosa.stft(y_percussive, n_fft=n_fft, hop_length=HOP_LENGTH))
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    low, high = DROP_BAND_HZ
+    mask = (freqs >= low) & (freqs <= high)
+    if not mask.any():
+        mask[min(1, freqs.size - 1)] = True
+    s_db = librosa.amplitude_to_db(spec[mask], ref=np.max)
+    return librosa.onset.onset_strength(S=s_db, sr=sr, hop_length=HOP_LENGTH)
+
+
+def _smooth(curve: np.ndarray, sr: int) -> np.ndarray:
+    """Centered ``DROP_SMOOTH_SECONDS`` moving average, renormalized at the edges."""
+    width = max(1, int(round(DROP_SMOOTH_SECONDS * sr / HOP_LENGTH)))
+    kernel = np.ones(width)
+    num = np.convolve(curve, kernel, mode="same")
+    den = np.convolve(np.ones_like(curve), kernel, mode="same")
+    return num / np.maximum(den, 1e-12)
+
+
+def _frame_values(env: np.ndarray, times, sr: int) -> np.ndarray:
+    """Sample a frame-level envelope at the given times (0 for an empty envelope)."""
+    times = np.asarray(times, dtype=float)
+    if env.size == 0:
+        return np.zeros(times.size)
+    # round (not floor) so frame -> time -> frame round-trips exactly
+    frames = np.clip(np.rint(times * sr / HOP_LENGTH).astype(int), 0, env.size - 1)
+    return env[frames]
+
+
+def _make_candidates(times, y, sr, onset_norm, bass_norm, **fields) -> list[_Candidate]:
+    times = np.asarray(times, dtype=float)
+    onset = _frame_values(onset_norm, times, sr)
+    bass = _frame_values(bass_norm, times, sr)
+    levels = _peak_levels_db(y, sr, times)
+    return [
+        _Candidate(time=float(t), onset=float(o), level_db=float(lv), bass=float(b), **fields)
+        for t, o, lv, b in zip(times, onset, levels, bass)
+    ]
+
+
+def _gate(
+    cands: list[_Candidate],
+    min_energy: float,
+    min_bass: float,
+    min_level_db: float | None,
+    snare: tuple[float, float, float] | None = None,
+) -> None:
+    """Mark candidates below ``min_energy`` (onset), ``min_bass`` (bass) or ``min_level_db`` (dBFS).
+
+    Hard (drop-start) cuts are exempt from ``min_energy`` and ``min_bass`` but
+    must still pass ``min_level_db``. With ``snare = (min_db, bass_min,
+    bass_max)``, a soft candidate failing the bass/level (kick) rule is still
+    kept, tagged ``"snare"``, when its level is ``>= min_db`` and its bass lies
+    in ``[bass_min, bass_max]``; ``min_energy`` still applies to it.
+    """
+    for c in cands:
+        if c.reason:
+            continue
+        if not c.hard and c.energy_gated and c.onset < min_energy:
+            c.reason = "low energy"
+        elif not c.hard and c.bass < min_bass:
+            c.reason = "low bass"
+        elif min_level_db is not None and c.level_db < min_level_db:
+            c.reason = "quiet"
+        if c.reason in ("low bass", "quiet") and snare is not None and not c.hard:
+            snare_db, bass_lo, bass_hi = snare
+            if c.level_db >= snare_db and bass_lo <= c.bass <= bass_hi:
+                c.reason, c.tag = None, "snare"
+
+
+def _suppress_weaker_peaks(
+    times: np.ndarray,
+    strengths: np.ndarray,
+    min_interval: float,
+    kicks: np.ndarray | None = None,
+    double_hit_interval: float | None = None,
+) -> np.ndarray:
+    """Non-maximum suppression: keep the loudest peak within any ``min_interval`` window.
+
+    Peaks are visited from strongest to weakest; a peak is kept only if no
+    already-kept (hence louder) peak lies closer than ``min_interval``. Ties
+    favour the earlier peak. Exception (double hit): a kick (``kicks[i]``)
+    is also kept when exactly one kept peak lies closer than
+    ``min_interval``, that peak is a kick not already in a double hit, and
+    the two are at least ``double_hit_interval`` apart. Returns the kept
+    timestamps in ascending order.
+    """
+    order = np.lexsort((times, -strengths))
+    kept: list[float] = []
+    kept_kick: list[bool] = []
+    paired: list[bool] = []
+    for i in order:
+        t = float(times[i])
+        close = [j for j, k in enumerate(kept) if abs(t - k) < min_interval]
+        if close:
+            if double_hit_interval is None or kicks is None or not kicks[i] or len(close) != 1:
+                continue
+            j = close[0]
+            if not kept_kick[j] or paired[j] or abs(t - kept[j]) < double_hit_interval:
+                continue
+            paired[j] = True
+        kept.append(t)
+        kept_kick.append(bool(kicks[i]) if kicks is not None else False)
+        paired.append(bool(close))
+    return np.asarray(sorted(kept), dtype=float)
+
+
+def _space_cuts(cands: list[_Candidate], duration: float, beat_offset: float) -> list[float]:
+    """Shift surviving candidates by ``beat_offset`` and enforce each one's ``gap``.
+
+    Candidates are visited in time order; one is kept when it lies in
+    ``(0, duration)``, at least ``gap`` after the previous kept cut and at
+    least ``gap`` before ``duration``. A hard cut first evicts soft cuts closer
+    than its gap. Returns ``cut_points`` wrapped with ``0.0`` and ``duration``.
+    """
+    for c in cands:
+        c.cut_time = c.time + beat_offset
+    kept: list[_Candidate] = []
+    last = 0.0
+    for c in sorted((c for c in cands if c.reason is None), key=lambda c: c.cut_time):
+        t = c.cut_time
+        if not 0.0 < t < duration:
+            c.reason = "out of range"
+            continue
+        if duration - t < c.gap:
+            c.reason = "too close"
+            continue
+        if c.hard:
+            while kept and not kept[-1].hard and t - kept[-1].cut_time < c.gap:
+                kept.pop().reason = "too close"
+            last = kept[-1].cut_time if kept else 0.0
+        if t - last >= c.gap and t > last:
+            kept.append(c)
+            last = t
+        else:
+            c.reason = "too close"
+    return [0.0] + [round(c.cut_time, 6) for c in kept] + [round(duration, 6)]
+
+
+def _add_timed_snares(
+    cands: list[_Candidate],
+    cut_points: list[float],
+    duration: float,
+    after_min: float,
+    after_max: float,
+    min_db: float,
+) -> list[float]:
+    """Keep one snare per kept kick: a dropped candidate ``after_min``-``after_max`` s after it.
+
+    Kept kicks are candidates kept by the kick rule (untagged or ``double hit``).
+    Eligible candidates were dropped as ``low bass``, ``quiet``, ``weaker
+    neighbor`` or ``too close`` (so ``min_energy`` still applies; bass is
+    ignored) and have level ``>= min_db``. Per kick the strongest onset wins
+    (ties: earliest); each candidate serves one kick. Snares bypass
+    ``min_interval`` and do not reset the spacing of later kicks. Returns
+    ``cut_points`` with the snare cut times merged in.
+    """
+    kicks = sorted((c for c in cands if c.reason is None and c.tag in (None, "double hit")),
+                   key=lambda c: c.time)
+    taken = set(cut_points)
+    pool = [c for c in cands
+            if c.reason in ("low bass", "quiet", "weaker neighbor", "too close")
+            and not c.hard and c.level_db >= min_db and 0.0 < c.cut_time < duration
+            and round(c.cut_time, 6) not in taken]
+    added = []
+    for k in kicks:
+        window = [c for c in pool if after_min <= c.time - k.time <= after_max]
+        if not window:
+            continue
+        best = min(window, key=lambda c: (-c.onset, c.time))
+        pool.remove(best)
+        best.reason, best.tag = None, SNARE_AFTER_TAG
+        added.append(round(best.cut_time, 6))
+    if not added:
+        return cut_points
+    return [0.0] + sorted(set(cut_points[1:-1]) | set(added)) + [cut_points[-1]]
+
+
+def _debug_rows(cands: list[_Candidate], cut_points: list[float]) -> list[dict]:
+    """One row per candidate: time, gap to previous cut, level, onset, bass, kept/reason."""
+    rows = []
+    for c in sorted(cands, key=lambda c: (c.cut_time, c.time)):
+        t = round(c.cut_time, 6)
+        prev = max((p for p in cut_points[:-1] if p < t), default=0.0)
+        rows.append({
+            "time": t,
+            "gap": round(t - prev, 6),
+            "level_db": round(c.level_db, 2),
+            "onset": round(c.onset, 4),
+            "bass": round(c.bass, 4),
+            "kept": c.reason is None,
+            "reason": c.reason or c.tag or "",
+        })
+    return rows
+
+
+def _detect_spikes(onset_norm: np.ndarray, sr: int) -> tuple[float, np.ndarray]:
+    """Return ``(bpm, peak_times)``: peak-picked frames of the normalized onset envelope."""
+    tempo = librosa.feature.tempo(onset_envelope=onset_norm, sr=sr, hop_length=HOP_LENGTH)
+    bpm = float(np.atleast_1d(tempo)[0])
+    peaks = librosa.onset.onset_detect(
+        onset_envelope=onset_norm,
+        sr=sr,
+        hop_length=HOP_LENGTH,
+        units="frames",
+        backtrack=False,
+        normalize=False,
+        **SPIKE_PEAK_PICK,
+    )
+    peaks = np.asarray(peaks, dtype=int)
+    return bpm, librosa.frames_to_time(peaks, sr=sr, hop_length=HOP_LENGTH)
+
+
+def _detect_drop_sections(curve: np.ndarray, sr: int, duration: float) -> list[tuple[float, float]]:
+    """Return ``[(drop_start, drop_end), ...]`` from a smoothed bass loudness curve.
+
+    The curve is normalized to its peak. A drop is a passage that rises to at
+    least ``DROP_HIGH_THRESHOLD``, holds there for ``DROP_MIN_SECONDS``, and
+    sits at least ``DROP_MIN_JUMP`` above the quietest point of the preceding
+    ``DROP_LOOKBACK_SECONDS`` (the build-up). Passages already loud at the very
+    start of the track have no build-up and are not drops. Boundaries are the
+    points where the curve crosses halfway between build-up and plateau level,
+    which for a centered moving average is where the underlying step occurs.
+    Tracks without such a jump (including silence) yield ``[]``.
+    """
+    if curve.size == 0 or float(curve.max()) <= 1e-8:
+        return []
+    c = curve / float(curve.max())
+    times = librosa.frames_to_time(np.arange(c.size), sr=sr, hop_length=HOP_LENGTH)
+    lookback = max(1, int(round(DROP_LOOKBACK_SECONDS * sr / HOP_LENGTH)))
+
+    edges = np.diff(np.concatenate([[0], (c >= DROP_HIGH_THRESHOLD).astype(int), [0]]))
+    run_starts, run_ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+
+    drops: list[tuple[float, float]] = []
+    for s, e in zip(run_starts, run_ends):
+        if s == 0 or (drops and times[s] < drops[-1][1]):
+            continue
+        pre_level = float(c[max(0, s - lookback):s].min())
+        plateau = float(np.median(c[s:e]))
+        if plateau - pre_level < DROP_MIN_JUMP:
+            continue
+        mid = 0.5 * (pre_level + plateau)
+        i = s
+        while i > 0 and c[i - 1] >= mid:
+            i -= 1
+        j = e
+        while j < c.size and c[j] >= mid:
+            j += 1
+        start = float(times[i])
+        end = float(times[j]) if j < c.size else duration
+        end = min(end, duration)
+        if end - start >= DROP_MIN_SECONDS:
+            drops.append((start, end))
+    return drops
+
+
+def _snap_drop_start(
+    start: float, end: float, beat_times: np.ndarray, period: float, bass_raw: np.ndarray, sr: int
+) -> float:
+    """Snap a coarse drop start to the first beat whose bass hit is drop-loud.
+
+    The smoothed curve locates the jump only to within about a beat, because
+    impulsive kicks make it rise in steps. Beats within 1.5 periods of the
+    coarse start are checked against the raw bass band: the first whose local
+    peak reaches halfway between the build-up and in-drop beat peaks wins.
+    Falls back to the nearest beat within one period, else the coarse start.
+    """
+    if beat_times.size == 0:
+        return start
+    nearest = float(beat_times[int(np.argmin(np.abs(beat_times - start)))])
+    fallback = nearest if abs(nearest - start) <= max(period, 1e-9) else start
+    if period <= 0 or bass_raw.size == 0:
+        return fallback
+
+    def peak(b: float) -> float:
+        lo, hi = librosa.time_to_frames([b - 0.05, b + 0.1], sr=sr, hop_length=HOP_LENGTH)
+        lo, hi = max(int(lo), 0), min(int(hi) + 1, bass_raw.size)
+        return float(bass_raw[lo:hi].max()) if hi > lo else 0.0
+
+    window = 1.5 * period
+    before = beat_times[(beat_times >= start - DROP_LOOKBACK_SECONDS) & (beat_times < start - window)]
+    inside = beat_times[(beat_times > start + window) & (beat_times < end)]
+    if before.size == 0 or inside.size == 0:
+        return fallback
+    threshold = 0.5 * (np.median([peak(b) for b in before]) + np.median([peak(b) for b in inside]))
+    for b in beat_times[(beat_times >= start - window) & (beat_times <= start + window)]:
+        if peak(float(b)) >= threshold:
+            return float(b)
+    return fallback
+
+
+def _drop_cut_times(
+    beat_times: np.ndarray,
+    drops: list[tuple[float, float]],
+    bass_raw: np.ndarray,
+    sr: int,
+    every_beat: bool = False,
+) -> tuple[list[tuple[float, str]], list[tuple[float, float]]]:
+    """Section-adaptive cut times as ``(time, kind)`` with kind ``hard``/``inside``/``outside``.
+
+    Each drop start is snapped to its first loud bass beat (see
+    ``_snap_drop_start``) and becomes a hard cut. Inside drops every beat and
+    half-beat is a candidate; outside drops every ``DROP_SLOW_BEAT_STEP``-th
+    beat of each section is (every beat when ``every_beat``, so the
+    loudness/bass gates pick the cuts instead of the calm step). Returns the times and the snapped drop intervals.
+    """
+    period = float(np.median(np.diff(beat_times))) if beat_times.size > 1 else 0.0
+    snapped = [(start, end) for start, end in
+               ((_snap_drop_start(s, e, beat_times, period, bass_raw, sr), e) for s, e in drops) if start < end]
+
+    def in_drop(t: float) -> bool:
+        return any(s <= t < e for s, e in snapped)
+
+    out: list[tuple[float, str]] = []
+    for s, e in snapped:
+        out.append((s, "hard"))
+        grid = np.concatenate([[s], beat_times[(beat_times > s) & (beat_times < e)]])
+        for k, a in enumerate(grid):
+            if a > s:
+                out.append((float(a), "inside"))
+            # half-beat subdivision (DROP_FAST_BEAT_STEP); the last beat uses the median period
+            span = grid[k + 1] - a if k + 1 < grid.size else period
+            if 0.0 < span <= 1.5 * period and a + span * DROP_FAST_BEAT_STEP < e:
+                out.append((float(a + span * DROP_FAST_BEAT_STEP), "inside"))
+
+    count = 0  # beat index within the current non-drop section
+    for t in beat_times:
+        if in_drop(float(t)):
+            count = 0  # the next non-drop section restarts its 4-beat count
+            continue
+        if every_beat or count % DROP_SLOW_BEAT_STEP == 0:
+            out.append((float(t), "outside"))
+        count += 1
+    return out, snapped
+
+
+def analyze_beats(
+    audio_path: str,
+    beat_step: int = 1,
+    min_interval: float | None = None,
+    beat_offset: float = 0.0,
+    min_energy: float = 0.0,
+    start_bpm: float | None = None,
+    mode: str = "beats",
+    min_level_db: float | None = None,
+    debug: bool = False,
+    target: str = "full",
+    min_bass: float = 0.0,
+    snares: bool = False,
+    snare_min_db: float = DEFAULT_SNARE_MIN_DB,
+    snare_bass_min: float = DEFAULT_SNARE_BASS_MIN,
+    snare_bass_max: float = DEFAULT_SNARE_BASS_MAX,
+    double_hit_interval: float | None = None,
+    snare_after_min: float = DEFAULT_SNARE_AFTER_MIN,
+    snare_after_max: float = DEFAULT_SNARE_AFTER_MAX,
+) -> dict:
+    """Detect beats in an audio file and derive video cut points.
+
+    Args:
+        audio_path: Path to the audio file.
+        beat_step: Cut on every Nth detected beat (1 = every beat; ``beats`` mode only).
+        min_interval: Minimum segment length in seconds. Any value ``>= 0``
+            (including ``0.0``) is applied exactly as given in every mode.
+            ``None`` (default) means ``0.0`` in ``beats``/``spikes`` mode and
+            the section defaults in ``drops`` mode (``0.25`` s outside drops,
+            ``0.12`` s inside).
+        beat_offset: Seconds added to every interior cut timestamp (negative
+            values cut slightly early, e.g. ``-0.04``). The start (``0.0``) and
+            end (``duration``) cut points are never shifted, and shifted cuts
+            falling outside ``(0, duration)`` are dropped.
+        min_energy: Minimum normalized onset strength in ``[0.0, 1.0]`` (onset
+            strength divided by the track's peak). ``0.0`` (default) keeps
+            every candidate. Never gates drop detection or drop-start cuts.
+        start_bpm: Optional initial tempo estimate for the beat tracker
+            (librosa's default of 120 BPM when ``None``). Unused in ``spikes`` mode.
+        mode: ``"beats"`` (default) cuts on tempo-grid beats from
+            ``beat_track``. ``"spikes"`` cuts on percussive onset peaks
+            (off-grid transients included); among peaks closer than
+            ``min_interval`` only the strongest onset survives. ``"drops"``
+            detects drop sections from a smoothed 20-150 Hz bass curve and
+            adapts pacing: every 4 beats outside drops, a hard cut on each
+            drop's first beat, then every beat and half-beat inside drops.
+        min_level_db: Each candidate's peak level
+            is ``20*log10(max |y|)`` within +/-30 ms; candidates quieter than
+            this (dBFS) are dropped, drop-start hard cuts included. ``None``
+            (default) applies ``-4.0``; passing a value explicitly also makes
+            ``drops`` mode consider every beat outside drops. In ``beats``
+            mode only an explicit value gates (beats below it are dropped as
+            ``quiet``); ``None`` keeps every beat there.
+        debug: When true, the result also contains ``debug``: one row per
+            candidate with ``time``, ``gap``, ``level_db``, ``onset``,
+            ``bass``, ``kept`` and ``reason`` (``quiet``, ``low energy``,
+            ``low bass``, ``too close``, ``weaker neighbor`` or ``out of range``).
+        target: ``spikes`` only. ``"full"`` (default) takes candidates from
+            full-band percussive onsets; ``"bass"`` from onsets of the
+            percussive 20-150 Hz STFT bins (no mel), so vocals and hi-hats do
+            not create candidates. Ignored in other modes.
+        min_bass: ``spikes``/``drops`` only, in ``[0.0, 1.0]``. Candidates
+            whose normalized 20-150 Hz level (the debug ``bass`` value) is
+            below this are dropped (not drop-start hard cuts). A value above
+            ``0`` also makes ``drops`` mode consider every beat outside drops.
+        snares: ``spikes`` only. Besides candidates passing the kick rule
+            (``min_bass`` and ``min_level_db``), also keep candidates with
+            level ``>= snare_min_db`` and bass in
+            ``[snare_bass_min, snare_bass_max]``; their debug reason is
+            ``"snare"`` (with ``kept`` true). Also, after spacing, keep for
+            each kept kick the strongest dropped candidate lying
+            ``snare_after_min``-``snare_after_max`` s after it with level
+            ``>= snare_min_db`` (bass ignored, ``min_interval`` bypassed);
+            debug reason ``"snare after kick"``. Ignored in other modes.
+        snare_min_db: Snare peak-level threshold in dBFS (default ``-2.0``).
+        snare_bass_min: Snare lower bass bound, ``0.0``-``1.0`` (default ``0.18``).
+        snare_bass_max: Snare upper bass bound, ``0.0``-``1.0`` (default ``0.35``).
+        snare_after_min: Timing-snare window start after a kept kick, seconds
+            ``>= 0`` (default ``0.14``).
+        snare_after_max: Timing-snare window end, ``>= snare_after_min`` (default ``0.23``).
+        double_hit_interval: ``spikes`` only, ``>= 0``. Two candidates closer
+            than ``min_interval`` are both kept when both are kicks (pass the
+            ``min_bass``/``min_level_db`` kick rule; snares do not count) and
+            they are at least this far apart; the later one's debug reason
+            is ``"double hit"``. Each kick pairs at most once. ``None``
+            (default) equals ``min_interval``, i.e. no double hits.
+
+    Returns:
+        dict with ``bpm`` (float), ``duration`` (float, seconds),
+        ``cut_points`` (list of floats from 0.0 to duration) and
+        ``clip_count`` (``len(cut_points) - 1``). ``drops`` mode also returns
+        ``drops``: the detected ``[(drop_start, drop_end), ...]`` intervals
+        (start snapped to a beat, before ``beat_offset``).
+    """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
+    if beat_step < 1:
+        raise ValueError("beat_step must be >= 1")
+    if min_interval is not None and min_interval < 0:
+        raise ValueError("min_interval must be >= 0")
+    if not 0.0 <= min_energy <= 1.0:
+        raise ValueError("min_energy must be between 0.0 and 1.0")
+    if start_bpm is not None and start_bpm <= 0:
+        raise ValueError("start_bpm must be > 0")
+    if min_level_db is not None and not np.isfinite(min_level_db):
+        raise ValueError("min_level_db must be a finite number")
+    if target not in TARGETS:
+        raise ValueError(f"target must be one of {TARGETS}, got {target!r}")
+    if not 0.0 <= min_bass <= 1.0:
+        raise ValueError("min_bass must be between 0.0 and 1.0")
+    if not np.isfinite(snare_min_db):
+        raise ValueError("snare_min_db must be a finite number")
+    if not (0.0 <= snare_bass_min <= 1.0 and 0.0 <= snare_bass_max <= 1.0):
+        raise ValueError("snare_bass_min and snare_bass_max must be between 0.0 and 1.0")
+    if snare_bass_min > snare_bass_max:
+        raise ValueError("snare_bass_min must be <= snare_bass_max")
+    if double_hit_interval is not None and not (np.isfinite(double_hit_interval) and double_hit_interval >= 0):
+        raise ValueError("double_hit_interval must be >= 0")
+    if not (np.isfinite(snare_after_min) and np.isfinite(snare_after_max) and 0.0 <= snare_after_min):
+        raise ValueError("snare_after_min and snare_after_max must be finite and >= 0")
+    if snare_after_min > snare_after_max:
+        raise ValueError("snare_after_min must be <= snare_after_max")
+    snare_rule = (snare_min_db, snare_bass_min, snare_bass_max) if snares and mode == "spikes" else None
+    gates_set = min_level_db is not None or min_bass > 0.0
+    level_gate = DEFAULT_MIN_LEVEL_DB if min_level_db is None else min_level_db
+
+    y, sr = librosa.load(audio_path, sr=None, mono=True)
+    duration = float(librosa.get_duration(y=y, sr=sr))
+    if duration <= 0:
+        raise ValueError(f"Audio file has no content: {audio_path}")
+
+    # Onsets always come from the full-spectrum percussive component, so
+    # sustained harmonic content does not smear the envelope.
+    y_percussive = librosa.effects.percussive(y)
+    onset_env = _onset_envelope(y_percussive, sr)
+    onset_norm = _global_normalize(onset_env)
+
+    # The bass band is computed separately from STFT bins of the full signal.
+    need_bass = mode == "drops" or debug or min_bass > 0.0 or snare_rule is not None
+    bass_raw = _bass_band(y, sr) if need_bass else np.zeros(0)
+    bass_norm = _global_normalize(bass_raw)
+
+    extra: dict = {}
+    if mode == "spikes":
+        if target == "bass":
+            onset_norm = _global_normalize(_bass_onset_envelope(y_percussive, sr))
+        bpm, times = _detect_spikes(onset_norm, sr)
+        gap = 0.0 if min_interval is None else min_interval
+        cands = _make_candidates(times, y, sr, onset_norm, bass_norm, gap=gap)
+        _gate(cands, min_energy, min_bass, level_gate, snare_rule)
+        alive = [c for c in cands if c.reason is None]
+        if alive:
+            dhi = gap if double_hit_interval is None else double_hit_interval
+            double_hits = dhi < gap
+            kept = set(_suppress_weaker_peaks(
+                np.array([c.time for c in alive]), np.array([c.onset for c in alive]), gap,
+                **({"kicks": np.array([c.tag is None for c in alive]), "double_hit_interval": dhi}
+                   if double_hits else {})).tolist())
+            prev = None
+            for c in sorted(alive, key=lambda c: c.time):
+                if c.time not in kept:
+                    c.reason = "weaker neighbor"
+                    continue
+                if double_hits and prev is not None and c.time - prev < gap:
+                    c.tag, c.gap = "double hit", dhi
+                prev = c.time
+    else:
+        tempo, beat_times = _track_beats(onset_env, sr, start_bpm)
+        bpm = tempo
+        if mode == "drops":
+            drops = _detect_drop_sections(_smooth(bass_raw, sr), sr, duration)
+            times_kinds, snapped = _drop_cut_times(beat_times, drops, bass_raw, sr, every_beat=gates_set)
+            if min_interval is None:
+                gaps = {"outside": DROP_OUTSIDE_MIN_INTERVAL, "inside": DROP_INSIDE_MIN_INTERVAL}
+            else:
+                gaps = {"outside": min_interval, "inside": min_interval}
+            gaps["hard"] = gaps["inside"]
+            cands = []
+            for t, kind in times_kinds:
+                cands += _make_candidates([t], y, sr, onset_norm, bass_norm, gap=gaps[kind],
+                                          hard=kind == "hard", energy_gated=kind == "outside")
+            _gate(cands, min_energy, min_bass, level_gate)
+            extra["drops"] = [(round(s, 6), round(e, 6)) for s, e in snapped]
+        else:
+            gap = 0.0 if min_interval is None else min_interval
+            cands = _make_candidates(beat_times[::beat_step], y, sr, onset_norm, bass_norm, gap=gap)
+            # Level gate only when passed explicitly; ``None`` keeps every beat.
+            _gate(cands, min_energy, 0.0, min_level_db)
+
+    cut_points = _space_cuts(cands, duration, beat_offset)
+    if snare_rule is not None:
+        cut_points = _add_timed_snares(cands, cut_points, duration, snare_after_min, snare_after_max, snare_min_db)
+    result = {
+        "bpm": round(bpm, 2),
+        "duration": round(duration, 6),
+        "cut_points": cut_points,
+        "clip_count": len(cut_points) - 1,
+        **extra,
+    }
+    if debug:
+        result["debug"] = _debug_rows(cands, cut_points)
+    return result
+
+
+def _track_beats(onset_env: np.ndarray, sr: int, start_bpm: float | None) -> tuple[float, np.ndarray]:
+    """Beat-track the percussive onset envelope (``trim=False``); returns ``(bpm, beat_times)``."""
+    track_kwargs = {"onset_envelope": onset_env, "sr": sr, "units": "frames", "trim": False}
+    if start_bpm is not None:
+        track_kwargs["start_bpm"] = start_bpm
+    tempo, beat_frames = librosa.beat.beat_track(**track_kwargs)
+    beat_frames = np.asarray(beat_frames, dtype=int)
+    return float(np.atleast_1d(tempo)[0]), librosa.frames_to_time(beat_frames, sr=sr, hop_length=HOP_LENGTH)
