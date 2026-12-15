@@ -11,6 +11,7 @@ snare-after-min: 0.14
 snare-after-max: 0.23
 target: full
 beat-offset: -0.05
+snap-to-onset: 0.0
 min-energy: 0.0
 debug: true
 preview: true
