@@ -1,0 +1,10 @@
+# Core engine (also needs ffmpeg/ffprobe on PATH).
+librosa>=0.10
+numpy>=1.26
+soundfile>=0.12
+tqdm>=4.66
+PyYAML>=6.0
+# Evaluation (eval/run_eval.py).
+mir_eval>=0.7
+# Tests.
+pytest>=8.0

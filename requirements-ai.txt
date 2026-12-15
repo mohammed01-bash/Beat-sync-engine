@@ -1,0 +1,11 @@
+# Optional AI analysis (--stems, --beat-tracker beatthis/madmom, --sections with allin1, --avoid-vocals).
+# CPU-only PyTorch: install with
+#   .venv/bin/pip install -r requirements-ai.txt
+# The engine runs without these; AI flags print an install hint when they are missing.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torchaudio
+# Stem separation (htdemucs).
+demucs>=4.0.1
+# Beat and downbeat tracking (Beat This!).
+beat-this @ https://github.com/CPJKU/beat_this/archive/main.zip
