@@ -62,6 +62,7 @@ class _Candidate:
     cut_time: float = 0.0  # time after beat_offset
     downbeat: bool = False  # lies on (or within DOWNBEAT_TOLERANCE of) a downbeat
     sub: int = 0  # --subdivide: k for the k-th inserted point after a beat (0 = on the beat)
+    snap_ms: float = 0.0  # --snap-to-onset: how far the kept cut was moved (milliseconds)
 
 
 def _onset_envelope(y_percussive: np.ndarray, sr: int) -> np.ndarray:
@@ -290,6 +291,60 @@ def _add_timed_snares(
     return [0.0] + sorted(set(cut_points[1:-1]) | set(added)) + [cut_points[-1]]
 
 
+SNAP_HOP = 128  # ~2.9 ms at 44.1 kHz: onset resolution for --snap-to-onset
+
+
+def _onset_peaks(y: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray]:
+    """Drum hits for snapping: ``(times, strengths)`` of peak-picked percussive onsets.
+
+    Onset strength of the percussive component at ``SNAP_HOP`` resolution,
+    normalized to its peak; peaks come from ``librosa.onset.onset_detect``
+    (default peak picking), so flat or silent stretches have no onsets.
+    """
+    if y.size == 0 or not np.any(y):
+        return np.zeros(0), np.zeros(0)
+    env = librosa.onset.onset_strength(y=librosa.effects.percussive(y), sr=sr, hop_length=SNAP_HOP)
+    env = _global_normalize(env)
+    frames = librosa.onset.onset_detect(onset_envelope=env, sr=sr, hop_length=SNAP_HOP, units="frames")
+    frames = np.asarray(frames, dtype=int)
+    return librosa.frames_to_time(frames, sr=sr, hop_length=SNAP_HOP), env[frames]
+
+
+def _snap_cuts(
+    cands: list[_Candidate],
+    duration: float,
+    beat_offset: float,
+    onset_times: np.ndarray,
+    onset_strengths: np.ndarray,
+    window: float,
+) -> list[float]:
+    """Move each kept cut's grid time to the strongest onset within ``+/-window`` s.
+
+    Runs after gating/spacing: kept candidates (``reason is None``) are
+    visited in time order; the strongest onset within the window of the
+    candidate's detection time (before ``beat_offset``) becomes its new time,
+    and ``beat_offset`` is added after snapping. A cut stays where it is when
+    the window has no onset, or when the snapped cut would not lie strictly
+    after the previous (final) cut and strictly before the next cut and inside
+    ``(0, duration)``; this also keeps the second of two cuts competing for one
+    onset at its grid time. Cuts are never added, removed or reordered.
+    Returns the new ``cut_points``.
+    """
+    kept = sorted((c for c in cands if c.reason is None), key=lambda c: c.cut_time)
+    prev = 0.0
+    for i, c in enumerate(kept):
+        nxt = kept[i + 1].cut_time if i + 1 < len(kept) else duration
+        w = (onset_times >= c.time - window - 1e-9) & (onset_times <= c.time + window + 1e-9)
+        if np.any(w):
+            hit = float(onset_times[w][np.argmax(onset_strengths[w])])
+            new = hit + beat_offset
+            if prev < new < nxt and 0.0 < new < duration:
+                c.snap_ms = (new - c.cut_time) * 1000.0
+                c.cut_time = new
+        prev = c.cut_time
+    return [0.0] + [round(c.cut_time, 6) for c in kept] + [round(duration, 6)]
+
+
 def _subdivide(times: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
     """Insert ``n - 1`` evenly spaced points between each pair of consecutive times.
 
@@ -307,11 +362,13 @@ def _subdivide(times: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
     return grid, sub
 
 
-def _debug_rows(cands: list[_Candidate], cut_points: list[float], subdivide: int = 1) -> list[dict]:
+def _debug_rows(cands: list[_Candidate], cut_points: list[float], subdivide: int = 1,
+                snap: bool = False) -> list[dict]:
     """One row per candidate: time, gap to previous cut, level, onset, bass, kept/reason.
 
     With ``subdivide > 1`` each row also has ``sub`` (0 = tracked beat, k =
-    k-th inserted point after it)."""
+    k-th inserted point after it). With ``snap`` rows also have ``snap_ms``
+    (the --snap-to-onset shift of a kept cut, ``None`` for dropped rows)."""
     rows = []
     for c in sorted(cands, key=lambda c: (c.cut_time, c.time)):
         t = round(c.cut_time, 6)
@@ -328,6 +385,8 @@ def _debug_rows(cands: list[_Candidate], cut_points: list[float], subdivide: int
         })
         if subdivide > 1:
             rows[-1]["sub"] = c.sub
+        if snap:
+            rows[-1]["snap_ms"] = round(c.snap_ms, 1) if c.reason is None else None
     return rows
 
 
@@ -495,6 +554,8 @@ def analyze_beats(
     beats: dict | None = None,
     cut_on: str = "beats",
     subdivide: int = 1,
+    snap_to_onset: float = 0.0,
+    snap_audio: str | None = None,
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
 
@@ -586,6 +647,16 @@ def analyze_beats(
             ``min_level_db``, ``min_energy``, ``min_interval`` and
             ``beat_offset`` apply to them. ``1`` (default) changes nothing;
             ignored in ``spikes``/``drops`` modes.
+        snap_to_onset: Milliseconds, ``>= 0``. ``0`` (default) is off and
+            changes nothing. Otherwise, after tracking, subdivision, gating
+            and spacing, each kept cut moves to the strongest onset (drum hit)
+            within +/- this many ms of its detection time, then
+            ``beat_offset`` is added (see ``_snap_cuts``); no onset in the
+            window keeps the cut. Onsets come from ``snap_audio`` when given
+            (e.g. the drums stem), else from ``audio_path`` (the full mix,
+            even when ``analysis_audio`` is set). Debug rows gain
+            ``snap_ms``; the result gains ``snap_to_onset``.
+        snap_audio: Optional signal to find snap onsets in (default: the mix).
 
     Returns:
         dict with ``bpm`` (float), ``duration`` (float, seconds),
@@ -628,6 +699,8 @@ def analyze_beats(
         raise ValueError("snare_after_min and snare_after_max must be finite and >= 0")
     if snare_after_min > snare_after_max:
         raise ValueError("snare_after_min must be <= snare_after_max")
+    if not (np.isfinite(snap_to_onset) and snap_to_onset >= 0):
+        raise ValueError("snap_to_onset must be a finite number of milliseconds >= 0")
     if cut_on not in CUT_ON:
         raise ValueError(f"cut_on must be one of {CUT_ON}, got {cut_on!r}")
     snare_rule = (snare_min_db, snare_bass_min, snare_bass_max) if snares and mode == "spikes" else None
@@ -738,6 +811,16 @@ def analyze_beats(
     cut_points = _space_cuts(cands, duration, beat_offset)
     if snare_rule is not None:
         cut_points = _add_timed_snares(cands, cut_points, duration, snare_after_min, snare_after_max, snare_min_db)
+    snap = snap_to_onset > 0
+    if snap:
+        if snap_audio is None and not analysis_audio:
+            y_snap, sr_snap = y, sr
+        else:
+            y_snap, sr_snap = librosa.load(snap_audio or audio_path, sr=None, mono=True)
+        onset_times, onset_strengths = _onset_peaks(y_snap, sr_snap)
+        cut_points = _snap_cuts(cands, duration, beat_offset, onset_times, onset_strengths,
+                                snap_to_onset / 1000.0)
+        extra["snap_to_onset"] = snap_to_onset
     result = {
         "bpm": round(bpm, 2),
         "duration": round(duration, 6),
@@ -746,7 +829,7 @@ def analyze_beats(
         **extra,
     }
     if debug:
-        result["debug"] = _debug_rows(cands, cut_points, subdivide if mode == "beats" else 1)
+        result["debug"] = _debug_rows(cands, cut_points, subdivide if mode == "beats" else 1, snap)
     return result
 
 

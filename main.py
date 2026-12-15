@@ -113,6 +113,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--beat-offset", type=float, default=0.0,
                         help="Shift interior cut points by this many seconds; negative cuts "
                              "before the beat, e.g. -0.04 (default: 0.0).")
+    parser.add_argument("--snap-to-onset", type=float, default=0.0, metavar="MS",
+                        help="After beats are tracked, subdivided, filtered and spaced, move each kept "
+                             "cut to the strongest onset (drum hit) within +/-MS milliseconds, found "
+                             "on the full mix (on the drums stem when stems are separated, e.g. "
+                             "--stems). No onset in the window keeps the cut; cuts are never added, "
+                             "removed or reordered (of two cuts competing for one onset, the second "
+                             "stays on its grid time). --beat-offset is applied after snapping. "
+                             "--debug shows the shift (ms) in a 'Snap' column (default: 0, off).")
     parser.add_argument("--min-energy", type=float, default=0.0,
                         help="Drop beats whose onset strength, normalized to the track's peak "
                              "(0.0-1.0), is below this value so quiet passages hold the "
@@ -320,6 +328,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--beat-step must be >= 1")
     if args.subdivide < 1:
         parser.error("--subdivide must be >= 1")
+    if not (math.isfinite(args.snap_to_onset) and args.snap_to_onset >= 0):
+        parser.error("--snap-to-onset must be a number of milliseconds >= 0")
     if args.min_interval is not None and args.min_interval < 0:
         parser.error("--min-interval must be >= 0")
     if not 0.0 <= args.min_energy <= 1.0:
@@ -363,10 +373,15 @@ def format_debug_table(rows: list[dict]) -> str:
     ``Bar`` shows ``1`` for candidates on a downbeat (first beat of a bar).
     With ``--subdivide`` rows carry ``sub`` and a ``Sub`` column shows ``+k``
     for the k-th inserted point after a tracked beat (blank on the beat).
+    With ``--snap-to-onset`` a ``Snap`` column (milliseconds) shows each kept cut's shift
+    (blank for dropped candidates); ``Time`` is the final, snapped cut time.
     """
     subdivide = any("sub" in r for r in rows)
+    snap = any("snap_ms" in r for r in rows)
     sub_head = f" | {'Sub':>3}" if subdivide else ""
-    header = f"{'Time':>9} | {'Gap':>7} | {'Level(dB)':>9} | {'Onset':>6} | {'Bass':>6} | {'Bar':>3}{sub_head} | Kept"
+    snap_head = f" | {'Snap':>7}" if snap else ""
+    header = (f"{'Time':>9} | {'Gap':>7} | {'Level(dB)':>9} | {'Onset':>6} | {'Bass':>6} | {'Bar':>3}"
+              f"{sub_head}{snap_head} | Kept")
     lines = [header, "-" * len(header)]
     for r in rows:
         if r["kept"]:
@@ -375,6 +390,9 @@ def format_debug_table(rows: list[dict]) -> str:
             kept = f"no ({r['reason']})"
         bar = "1" if r.get("downbeat") else ""
         sub = (f" | {('+' + str(r['sub'])) if r.get('sub') else '':>3}") if subdivide else ""
+        if snap:
+            ms = r.get("snap_ms")
+            sub += f" | {'' if ms is None else f'{ms:+.1f}':>7}"
         lines.append(
             f"{r['time']:9.3f} | {r['gap']:7.3f} | {r['level_db']:9.2f} | "
             f"{r['onset']:6.3f} | {r['bass']:6.3f} | {bar:>3}{sub} | {kept}"
@@ -404,6 +422,7 @@ def analyzer_kwargs(args: argparse.Namespace) -> dict:
         snare_after_max=args.snare_after_max,
         cut_on=args.cut_on,
         subdivide=args.subdivide,
+        snap_to_onset=args.snap_to_onset,
     )
 
 
@@ -455,6 +474,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         kwargs["analysis_audio"] = analysis_audio
     if beats is not None:
         kwargs["beats"] = beats
+    if stems and args.snap_to_onset > 0:
+        kwargs["snap_audio"] = stems["drums"]
     analysis = analyze_beats(args.audio, **kwargs)
     if stems:
         analysis["stems"] = stems
