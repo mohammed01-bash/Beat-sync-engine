@@ -65,6 +65,8 @@ class _Candidate:
     snap_ms: float = 0.0  # --snap-to-onset: how far the kept cut was moved (milliseconds)
     strength: float | None = None  # --gate relative: drum strength (onset + level) on the gate source
     lead: int = 0  # --lead-frames: frames the kept cut was actually moved earlier
+    hit: str | None = None  # --hits: drum types within the hit window, e.g. "K+S" ("" = none)
+    hit_kind: str | None = None  # --hits: chosen type of the hit a kept cut snapped to
 
 
 def _onset_envelope(y_percussive: np.ndarray, sr: int) -> np.ndarray:
@@ -460,6 +462,28 @@ def _lead_cuts(cands: list[_Candidate], duration: float, lead_frames: int, fps: 
     return [0.0] + [round(c.cut_time, 6) for c in kept] + [round(duration, 6)]
 
 
+DEFAULT_HIT_WINDOW_MS = 40.0
+
+
+def _hit_filter(cands: list[_Candidate], hits: dict, chosen: np.ndarray, window: float) -> None:
+    """``--hits``: label every candidate with the drum types near it; drop live ones with no chosen hit.
+
+    ``hits`` is ``src.drum_hits.classify`` output and ``chosen`` the mask of
+    onsets carrying a chosen type (strength percentile applied). A
+    candidate's ``hit`` lists the types of every onset within ``+/-window``
+    of its detection time; a live candidate without a chosen onset in that
+    window is dropped with reason ``no hit``.
+    """
+    from src.drum_hits import label
+
+    times = np.asarray(hits["times"], float)
+    for c in cands:
+        near = np.flatnonzero(np.abs(times - c.time) <= window + 1e-9)
+        c.hit = label(set().union(*[hits["types"][i] for i in near]) if near.size else set())
+        if c.reason is None and not chosen[near].any():
+            c.reason = "no hit"
+
+
 def _subdivide(times: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
     """Insert ``n - 1`` evenly spaced points between each pair of consecutive times.
 
@@ -478,7 +502,8 @@ def _subdivide(times: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _debug_rows(cands: list[_Candidate], cut_points: list[float], subdivide: int = 1,
-                snap: bool = False, strength: bool = False, lead: bool = False) -> list[dict]:
+                snap: bool = False, strength: bool = False, lead: bool = False,
+                hit: bool = False) -> list[dict]:
     """One row per candidate: time, gap to previous cut, level, onset, bass, kept/reason.
 
     With ``subdivide > 1`` each row also has ``sub`` (0 = tracked beat, k =
@@ -508,6 +533,8 @@ def _debug_rows(cands: list[_Candidate], cut_points: list[float], subdivide: int
             rows[-1]["strength"] = None if c.strength is None else round(c.strength, 4)
         if lead:
             rows[-1]["lead"] = c.lead if c.reason is None else None
+        if hit:
+            rows[-1]["hit"] = c.hit or ""
     return rows
 
 
@@ -685,6 +712,10 @@ def analyze_beats(
     density: list[dict] | None = None,
     lead_frames: int = 0,
     fps: float = 30.0,
+    drum_hits: dict | None = None,
+    hit_types: list[str] | None = None,
+    hit_percentiles: dict | None = None,
+    hit_window_ms: float = DEFAULT_HIT_WINDOW_MS,
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
 
@@ -812,6 +843,21 @@ def analyze_beats(
             rows gain ``lead``; the result gains ``lead_frames``/``fps``.
             ``0`` (default) changes nothing.
         fps: Output frame rate for ``lead_frames`` (default ``30``).
+        drum_hits: ``src.drum_hits.classify`` output for the drums stem
+            (``times``, ``strengths``, ``types``, ``type_strength``).
+        hit_types: With ``drum_hits``, the types that get cuts (``kick``,
+            ``snare``, ``hat``). After every other gate, a live candidate
+            needs an onset of a chosen type within ``+/-hit_window_ms`` of its
+            detection time (else reason ``no hit``); hits below their type's
+            ``hit_percentiles`` percentile do not count. After spacing, kept
+            cuts snap to the strongest chosen hit in that window (the
+            ``snap_to_onset`` logic, replacing it), then ``beat_offset`` and
+            ``lead_frames`` apply as usual. Debug rows gain ``hit`` (types near
+            every candidate, e.g. ``K+S``); the result gains ``hits`` (counts)
+            and ``cut_hits`` (the chosen type of each interior cut).
+            ``None`` (default) changes nothing.
+        hit_percentiles: ``{type: 0-100}`` (default ``0`` each).
+        hit_window_ms: ``> 0`` (default ``40``).
 
     Returns:
         dict with ``bpm`` (float), ``duration`` (float, seconds),
@@ -868,6 +914,14 @@ def analyze_beats(
     lead_frames = int(lead_frames)
     if not (np.isfinite(fps) and fps > 0):
         raise ValueError("fps must be > 0")
+    if hit_types is not None:
+        from src.drum_hits import TYPES
+
+        bad = [k for k in hit_types if k not in TYPES]
+        if bad or not hit_types:
+            raise ValueError(f"hit_types must be a non-empty list of {TYPES}, got {hit_types!r}")
+    if not (np.isfinite(hit_window_ms) and hit_window_ms > 0):
+        raise ValueError("hit_window_ms must be > 0")
     if density is not None:
         for sec in density:
             if sec.get("density") not in DENSITIES:
@@ -998,14 +1052,24 @@ def analyze_beats(
                          "groups": _relative_gate(cands, gate_percentile, gate_main_percentile)}
     if gate_audio:
         extra["gate_source"] = gate_source
+    if hit_types:
+        if drum_hits is None:
+            raise ValueError("hit_types needs drum_hits (the classified drums stem)")
+        from src.drum_hits import chosen_hits
+
+        chosen = chosen_hits(drum_hits, list(hit_types), hit_percentiles)
+        hit_t = np.asarray(drum_hits["times"], float)[chosen]
+        hit_s = np.asarray(drum_hits["strengths"], float)[chosen]
+        hit_window = hit_window_ms / 1000.0
+        _hit_filter(cands, drum_hits, chosen, hit_window)
     if downbeat_times.size:
         for c in cands:
             c.downbeat = bool(np.min(np.abs(downbeat_times - c.time)) <= DOWNBEAT_TOLERANCE)
     cut_points = _space_cuts(cands, duration, beat_offset)
     if snare_rule is not None:
         cut_points = _add_timed_snares(cands, cut_points, duration, snare_after_min, snare_after_max, snare_min_db)
-    snap = snap_to_onset > 0
-    if snap:
+    snap = snap_to_onset > 0 or bool(hit_types)
+    if snap and not hit_types:
         if y_gate is not None:
             y_snap, sr_snap = y_gate, sr
         elif snap_audio is None and not analysis_audio:
@@ -1016,6 +1080,23 @@ def analyze_beats(
         cut_points = _snap_cuts(cands, duration, beat_offset, onset_times, onset_strengths,
                                 snap_to_onset / 1000.0)
         extra["snap_to_onset"] = snap_to_onset
+    if hit_types:
+        cut_points = _snap_cuts(cands, duration, beat_offset, hit_t, hit_s, hit_window)
+        for c in cands:
+            if c.reason is None:
+                d = np.abs(hit_t - (c.cut_time - beat_offset))
+                i = int(np.argmin(d)) if d.size else -1
+                kinds = [k for k in hit_types if i >= 0 and d[i] <= hit_window + 1e-6
+                         and k in drum_hits["types"][int(np.flatnonzero(chosen)[i])]]
+                c.hit_kind = kinds[0] if kinds else None
+        from src.drum_hits import counts
+
+        kept = sorted((c for c in cands if c.reason is None), key=lambda c: c.cut_time)
+        extra["cut_hits"] = [c.hit_kind for c in kept]
+        extra["hits"] = {"types": list(hit_types), "window_ms": hit_window_ms,
+                         "percentiles": {k: float((hit_percentiles or {}).get(k, 0.0)) for k in hit_types},
+                         "onsets": counts(drum_hits["types"]), "chosen_onsets": int(chosen.sum()),
+                         "cuts": {k: sum(c.hit_kind == k for c in kept) for k in hit_types}}
     if lead_frames:
         cut_points = _lead_cuts(cands, duration, lead_frames, fps)
         extra.update(lead_frames=lead_frames, fps=fps)
@@ -1028,7 +1109,8 @@ def analyze_beats(
     }
     if debug:
         result["debug"] = _debug_rows(cands, cut_points, subdivide if mode == "beats" else 1, snap,
-                                      strength=gate == "relative", lead=lead_frames > 0)
+                                      strength=gate == "relative", lead=lead_frames > 0,
+                                      hit=bool(hit_types))
     return result
 
 

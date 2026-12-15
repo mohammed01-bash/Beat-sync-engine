@@ -64,13 +64,16 @@ AUTO_SNAP_MS = 40.0
 AUTO_LEAD_FRAMES = 2
 
 
-def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict | None = None) -> list[AutoChoice]:
+def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict | None = None,
+                     hits: bool = False) -> list[AutoChoice]:
     """The fixed adaptive settings ``--auto`` turns on, as table rows.
 
     Beat This! tracker, drums-stem gate source, relative gate, section
     density, 40 ms onset snap and a 2-frame lead. Beat This! falls back to
     ``best_tracker`` and the drums stem to the mix when their optional
-    packages are missing. Options in ``user_set`` keep the user's value.
+    packages are missing. With ``hits`` (the user passed --hits) the drum-type
+    filter replaces the relative gate. Options in ``user_set`` keep the
+    user's value.
     """
     user_values = user_values or {}
     if available("beat_this.inference"):
@@ -85,6 +88,7 @@ def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict 
     rows = [
         ("beat_tracker", *tracker),
         ("gate_source", *source),
+        ("gate", "absolute", "your --hits picks the cuts instead of the relative gate") if hits else
         ("gate", "relative", "keep points above the song's own strength percentile, beats and sub points apart"),
         ("density", "auto", "section energy picks every 2nd beat / beats / beats + sub points"),
         ("snap_to_onset", AUTO_SNAP_MS, "move kept cuts to the strongest drum hit within +/-40 ms"),
@@ -224,7 +228,9 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
         times = aa._subdivide(beat_times, sub)[0] if effective_mode == "beats" else beat_times
         kind = "beats" if sub == 1 or effective_mode != "beats" else f"1/{sub}-beat points"
     levels = aa._peak_levels_db(y, sr, times) if len(times) else np.zeros(0)
-    if adaptive.get("gate") == "relative":
+    if adaptive.get("hits"):
+        add("min_level_db", None, "--hits: drum-type hits pick the cuts, no level gate")
+    elif adaptive.get("gate") == "relative":
         add("min_level_db", None, "--gate relative: the per-song strength percentile replaces the level gate")
     elif levels.size:
         pct = table["level_pct"]

@@ -153,6 +153,23 @@ def build_parser() -> argparse.ArgumentParser:
                              "--snap-to-onset and --beat-offset, so the new shot is on screen when "
                              "the hit lands; never onto the start or the previous cut. --debug shows "
                              "the frames applied in a 'Lead' column (default: 0, off).")
+    parser.add_argument("--hits", metavar="LIST", default=None,
+                        help="Drum-type cuts: classify every onset of the Demucs drums stem as kick, "
+                             "snare (claps included) and/or hat, and keep only grid points (beats + "
+                             "--subdivide points) with a hit of a chosen type within +/-40 ms "
+                             "(+/---snap-to-onset ms when set), then snap them to that hit; "
+                             "--beat-offset and --lead-frames apply as usual. LIST: kick, snare, hat, "
+                             "all, or a comma list such as kick,snare. --debug adds a 'Hit' column "
+                             "(K, S, H, K+S, ...) and per-type counts; --click uses a different pitch "
+                             "per type. With --auto it replaces the relative gate (default: off).")
+    parser.add_argument("--hit-strength-percentile", metavar="P|TYPE=P,...", default=None,
+                        help="--hits: drop weak hits, below this percentile (0-100) of their type's "
+                             "band level in the song; one number for every type or per type, e.g. "
+                             "kick=30,snare=10 (default: 0, keep all).")
+    parser.add_argument("--drum-classifier", choices=["bands"], default="bands",
+                        help="--hits classifier: bands (default) = per-song relative band energy "
+                             "(kick 30-150 Hz, snare/clap 150 Hz-2 kHz plus a 2-6 kHz noise burst, "
+                             "hat > 6 kHz).")
     parser.add_argument("--min-energy", type=float, default=0.0,
                         help="Drop beats whose onset strength, normalized to the track's peak "
                              "(0.0-1.0), is below this value so quiet passages hold the "
@@ -368,6 +385,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(f"{flag} must be between 0 and 100")
     if args.lead_frames < 0:
         parser.error("--lead-frames must be >= 0")
+    from src.drum_hits import parse_hit_types, parse_strength_percentiles
+
+    try:
+        args.hit_types = parse_hit_types(args.hits) if args.hits is not None else None
+        args.hit_percentiles = parse_strength_percentiles(args.hit_strength_percentile)
+    except ValueError as exc:
+        parser.error(f"--hits: {exc}" if "--hit-strength" not in str(exc) else str(exc))
     if not (math.isfinite(args.snap_to_onset) and args.snap_to_onset >= 0):
         parser.error("--snap-to-onset must be a number of milliseconds >= 0")
     if args.min_interval is not None and args.min_interval < 0:
@@ -422,12 +446,14 @@ def format_debug_table(rows: list[dict]) -> str:
     snap = any("snap_ms" in r for r in rows)
     strength = any("strength" in r for r in rows)
     lead = any("lead" in r for r in rows)
+    hit = any("hit" in r for r in rows)
     sub_head = f" | {'Sub':>3}" if subdivide else ""
     snap_head = f" | {'Snap':>7}" if snap else ""
     str_head = f" | {'Str':>5}" if strength else ""
     lead_head = f" | {'Lead':>4}" if lead else ""
+    hit_head = f" | {'Hit':<5}" if hit else ""
     header = (f"{'Time':>9} | {'Gap':>7} | {'Level(dB)':>9} | {'Onset':>6} | {'Bass':>6} | {'Bar':>3}"
-              f"{sub_head}{snap_head}{str_head}{lead_head} | Kept")
+              f"{sub_head}{snap_head}{str_head}{lead_head}{hit_head} | Kept")
     lines = [header, "-" * len(header)]
     for r in rows:
         if r["kept"]:
@@ -445,6 +471,8 @@ def format_debug_table(rows: list[dict]) -> str:
         if lead:
             ld = r.get("lead")
             sub += f" | {'' if not ld else f'-{ld}':>4}"
+        if hit:
+            sub += f" | {r.get('hit') or '':<5}"
         lines.append(
             f"{r['time']:9.3f} | {r['gap']:7.3f} | {r['level_db']:9.2f} | "
             f"{r['onset']:6.3f} | {r['bass']:6.3f} | {bar:>3}{sub} | {kept}"
@@ -485,7 +513,7 @@ def analyzer_kwargs(args: argparse.Namespace) -> dict:
 
 def needs_stems(args: argparse.Namespace) -> bool:
     return bool(args.stems or args.analyze_on != "mix" or args.avoid_vocals != "off"
-                or args.gate_source == "drums")
+                or args.gate_source == "drums" or getattr(args, "hit_types", None))
 
 
 def run_analysis(args: argparse.Namespace, log=print) -> dict:
@@ -500,7 +528,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         from src.auto_settings import adaptive_choices
 
         user_set = getattr(args, "user_set", frozenset())
-        fixed = adaptive_choices(user_set, {d: getattr(args, d) for d in user_set if hasattr(args, d)})
+        fixed = adaptive_choices(user_set, {d: getattr(args, d) for d in user_set if hasattr(args, d)},
+                                 hits=bool(getattr(args, "hit_types", None)))
         args = argparse.Namespace(**{**vars(args), **{c.dest: c.value for c in fixed if not c.overridden}})
     stems = None
     if needs_stems(args):
@@ -526,7 +555,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         auto = choose(args.audio, args.style, user_set=user_set,
                       user_values={d: getattr(args, d) for d in user_set if hasattr(args, d)}, beats=beats,
                       analysis_audio=analysis_audio,
-                      adaptive={"gate": args.gate, "density": args.density})
+                      adaptive={"gate": args.gate, "density": args.density,
+                                "hits": bool(getattr(args, "hit_types", None))})
         auto.choices[:0] = fixed
         log(format_table(auto))
         args = argparse.Namespace(**{**vars(args), **auto.values()})
@@ -541,6 +571,15 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         kwargs["snap_audio"] = stems["drums"]
     if args.gate_source == "drums":
         kwargs.update(gate_audio=stems["drums"], gate_source="drums")
+    if getattr(args, "hit_types", None):
+        import librosa
+
+        from src.drum_hits import classify
+
+        y_dr, sr_dr = librosa.load(stems["drums"], sr=None, mono=True)
+        kwargs.update(drum_hits=classify(y_dr, sr_dr), hit_types=args.hit_types,
+                      hit_percentiles=args.hit_percentiles,
+                      hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)
     density_method = None
     if args.density == "auto":
         if args.mode == "beats":
@@ -590,6 +629,17 @@ def adaptive_summary(analysis: dict) -> list[str]:
         from src.adaptive import format_section_table
 
         lines.append(format_section_table(analysis["density"], analysis.get("density_method", "")))
+    hits = analysis.get("hits")
+    if hits:
+        from src.drum_hits import LETTER
+
+        on = hits["onsets"]
+        pct = ", ".join(f"{k} P{v:g}" for k, v in hits["percentiles"].items() if v)
+        lines.append("Hits (bands, drums stem): "
+                     f"onsets K {on['kick']}, S {on['snare']}, H {on['hat']}, untyped {on['untyped']}; "
+                     f"chosen {'+'.join(LETTER[k] for k in hits['types'])} within +/-{hits['window_ms']:g} ms"
+                     + (f" ({pct})" if pct else "") + f": {hits['chosen_onsets']} hits; cuts "
+                     + ", ".join(f"{LETTER[k]} {n}" for k, n in hits["cuts"].items()))
     if analysis.get("lead_frames"):
         lines.append(f"Lead: cuts placed {analysis['lead_frames']} frame(s) at {analysis['fps']:g} fps "
                      f"before the hit (Time is final)")
@@ -627,7 +677,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"{s['start']:.2f}-{s['end']:.2f} {s['label']}" for s in analysis["sections"]))
         interior = analysis["cut_points"][1:-1]
         if args.click:
-            print(f"Wrote click track {write_click_track(args.audio, interior, args.click)}")
+            extra = {"kinds": analysis["cut_hits"]} if analysis.get("hits") else {}
+            print(f"Wrote click track {write_click_track(args.audio, interior, args.click, **extra)}")
         if args.export_markers:
             paths = export_markers(analysis, args.export_markers, fps=args.fps, audio_path=args.audio,
                                    resolution=args.resolution, timecode_start=args.timecode_start)
