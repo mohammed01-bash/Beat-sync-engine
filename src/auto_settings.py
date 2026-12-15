@@ -94,7 +94,8 @@ def half_double_check(beat_times: np.ndarray, onset_norm: np.ndarray, sr: int, b
 
 def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = frozenset(),
            user_values: dict | None = None, beats: dict | None = None,
-           tracker: tuple[str, str | None] | None = None) -> AutoResult:
+           tracker: tuple[str, str | None] | None = None,
+           analysis_audio: str | None = None) -> AutoResult:
     """Analyze ``audio_path`` and choose settings for ``style``.
 
     ``user_set`` holds dest names set explicitly (command line or preset):
@@ -102,7 +103,9 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
     user ``start_bpm`` seeds librosa's tracker and skips the half/double
     check, so derived spacing follows the user's tempo. With
     external ``beats`` (neural tracker), their tempo and beat times are used.
-    ``tracker`` = ``(name, why)`` adds a ``beat_tracker`` row (``why`` ``None``:
+    ``analysis_audio`` (a stem) is measured instead of the mix, peak-matched
+    to the mix exactly like ``analyze_beats`` does, so the chosen level gate
+    fits the signal that will be analyzed. ``tracker`` = ``(name, why)`` adds a ``beat_tracker`` row (``why`` ``None``:
     no row, the tracker was chosen by the user).
     """
     if style not in STYLES:
@@ -113,6 +116,13 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
     duration = float(librosa.get_duration(y=y, sr=sr))
     if duration <= 0:
         raise ValueError(f"Audio file has no content: {audio_path}")
+    if analysis_audio:
+        mix_peak = float(np.max(np.abs(y)))
+        y, sr = librosa.load(analysis_audio, sr=None, mono=True)
+        y = y[: int(np.ceil(duration * sr))]
+        stem_peak = float(np.max(np.abs(y))) if y.size else 0.0
+        if stem_peak > 1e-9:
+            y = y * (mix_peak / stem_peak)
     onset_env = aa._onset_envelope(librosa.effects.percussive(y), sr)
     onset_norm = aa._global_normalize(onset_env)
     user_bpm = user_values.get("start_bpm") if "start_bpm" in user_set else None

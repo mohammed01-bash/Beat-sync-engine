@@ -216,3 +216,28 @@ def test_user_start_bpm_drives_derived_spacing(tmp_path, monkeypatch):
     assert "no half/double check" in rows["start_bpm"].why
     assert rows["min_interval"].value == pytest.approx(0.9 * 60.0 / r.tempo, abs=0.002)
     assert r.tempo == pytest.approx(120.0, rel=0.05)
+
+
+def test_auto_measures_the_analyzed_stem(tmp_path):
+    mix, _ = _accent_track(tmp_path / "mix.wav", seconds=8.0)
+    y, sr = sf.read(mix)
+    rng = np.random.default_rng(1)
+    stem = 0.05 * rng.standard_normal(y.size) + 0.1 * y  # quiet, noisy stem
+    sf.write(str(tmp_path / "stem.wav"), stem.astype(np.float32), sr)
+    on_mix = auto.choose(mix, "medium").values()["min_level_db"]
+    on_stem = auto.choose(mix, "medium", analysis_audio=str(tmp_path / "stem.wav")).values()["min_level_db"]
+    assert on_stem != on_mix and on_stem <= 0.5  # peak-matched to the mix, so within full scale
+
+
+def test_cli_auto_passes_stem_to_choose(tmp_path, monkeypatch):
+    from tests.ai_fakes import install_fake_demucs
+
+    install_fake_demucs(monkeypatch)
+    path, _ = _accent_track(tmp_path / "a.wav", seconds=4.0)
+    _capture(monkeypatch)
+    seen = {}
+    real = auto.choose
+    monkeypatch.setattr(auto, "choose", lambda *a, **k: seen.update(k) or real(*a, **k))
+    assert cli.main(["--audio", path, "--dry-run", "--auto", "--analyze-on", "drums",
+                     "--stems-dir", str(tmp_path / "st")]) == 0
+    assert seen["analysis_audio"].endswith("drums.wav")

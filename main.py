@@ -429,7 +429,7 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         user_set = getattr(args, "user_set", frozenset())
         auto = choose(args.audio, args.style, user_set=user_set,
                       user_values={d: getattr(args, d) for d in user_set if hasattr(args, d)}, beats=beats,
-                      tracker=(tracker, tracker_why))
+                      tracker=(tracker, tracker_why), analysis_audio=analysis_audio)
         log(format_table(auto))
         args = argparse.Namespace(**{**vars(args), **auto.values()})
     kwargs = analyzer_kwargs(args)
