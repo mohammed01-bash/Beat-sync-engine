@@ -158,6 +158,12 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Beat tracker for beats/drops modes and downbeats: librosa (default; "
                          "downbeats estimated every 4 beats), beatthis (Beat This! neural "
                          "beats + downbeats) or madmom (RNN + DBN).")
+    ai.add_argument("--sections", action=argparse.BooleanOptionalAction, default=False,
+                    help="Detect song sections (intro/verse/chorus/drop/outro), print them and "
+                         "export them as section markers with --export-markers.")
+    ai.add_argument("--section-method", choices=["auto", "allin1", "librosa"], default="auto",
+                    help="auto (default): allin1 when installed, else a librosa novelty/energy "
+                         "fallback; allin1 or librosa force one.")
     ai.add_argument("--cut-on", choices=["beats", "downbeats"], default="beats",
                     help="beats mode: cut on every beat (default) or on downbeats only "
                          "(--beat-step then counts bars).")
@@ -385,6 +391,14 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
     analysis = analyze_beats(args.audio, **kwargs)
     if stems:
         analysis["stems"] = stems
+    if args.sections:
+        from src.sections import detect_sections
+
+        known_beats = analysis.get("beats") or (beats or {}).get("beats")
+        sections, method = detect_sections(
+            args.audio, args.section_method, beats=known_beats or None,
+            downbeats=analysis.get("downbeats") or None)
+        analysis["sections"], analysis["section_method"] = sections, method
     return analysis
 
 
@@ -407,6 +421,9 @@ def main(argv: list[str] | None = None) -> int:
             tracker = analysis.get("beat_tracker", "librosa")
             print(f"Downbeats ({len(analysis['downbeats'])}, {tracker}): "
                   + ", ".join(f"{t:.3f}" for t in analysis["downbeats"]))
+        if analysis.get("sections"):
+            print(f"Sections ({analysis['section_method']}): " + ", ".join(
+                f"{s['start']:.2f}-{s['end']:.2f} {s['label']}" for s in analysis["sections"]))
         interior = analysis["cut_points"][1:-1]
         if args.click:
             print(f"Wrote click track {write_click_track(args.audio, interior, args.click)}")
