@@ -18,6 +18,7 @@ from src.audio_analyzer import (
     DEFAULT_SNARE_MIN_DB,
     analyze_beats,
 )
+from src.ai.stems import DEFAULT_STEMS_DIR
 from src.click_track import write_click_track
 from src.marker_export import export_markers, parse_timecode
 from src.video_builder import (
@@ -141,6 +142,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--click", metavar="FILE.wav",
                         help="Write the song with a short click at every cut time (WAV, song at "
                              "-6 dB). Without --clips-dir/--output nothing is rendered.")
+    ai = parser.add_argument_group(
+        "AI analysis (optional: .venv/bin/pip install -r requirements-ai.txt)")
+    ai.add_argument("--stems", action=argparse.BooleanOptionalAction, default=False,
+                    help="Separate the song into drums/bass/other/vocals stems with Demucs "
+                         "(htdemucs, CPU), cached in --stems-dir by the file's SHA-256.")
+    ai.add_argument("--stems-dir", default=DEFAULT_STEMS_DIR,
+                    help=f"Stem cache folder (default: {DEFAULT_STEMS_DIR}).")
+    ai.add_argument("--analyze-on", choices=["mix", "drums", "bass", "vocals"], default="mix",
+                    help="Signal to analyze: the full mix (default) or a stem (implies --stems). "
+                         "Onsets, beats, levels and bass all come from it, so level gates are "
+                         "relative to the stem; e.g. --mode spikes --analyze-on drums catches "
+                         "kicks that have little bass in the mix.")
+    ai.add_argument("--beat-tracker", choices=["librosa", "beatthis", "madmom"], default="librosa",
+                    help="Beat tracker for beats/drops modes and downbeats: librosa (default; "
+                         "downbeats estimated every 4 beats), beatthis (Beat This! neural "
+                         "beats + downbeats) or madmom (RNN + DBN).")
+    ai.add_argument("--cut-on", choices=["beats", "downbeats"], default="beats",
+                    help="beats mode: cut on every beat (default) or on downbeats only "
+                         "(--beat-step then counts bars).")
     parser.add_argument("--export-markers", metavar="DIR",
                         help="Write the cut times (and drop sections in drops mode) for editors: "
                              "markers.csv, markers.edl (CMX3600, Resolve marker import), "
@@ -288,19 +308,84 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def format_debug_table(rows: list[dict]) -> str:
-    """Render analyze_beats debug rows as a fixed-width text table."""
-    header = f"{'Time':>9} | {'Gap':>7} | {'Level(dB)':>9} | {'Onset':>6} | {'Bass':>6} | Kept"
+    """Render analyze_beats debug rows as a fixed-width text table.
+
+    ``Bar`` shows ``1`` for candidates on a downbeat (first beat of a bar).
+    """
+    header = f"{'Time':>9} | {'Gap':>7} | {'Level(dB)':>9} | {'Onset':>6} | {'Bass':>6} | {'Bar':>3} | Kept"
     lines = [header, "-" * len(header)]
     for r in rows:
         if r["kept"]:
             kept = f"yes ({r['reason']})" if r["reason"] else "yes"
         else:
             kept = f"no ({r['reason']})"
+        bar = "1" if r.get("downbeat") else ""
         lines.append(
             f"{r['time']:9.3f} | {r['gap']:7.3f} | {r['level_db']:9.2f} | "
-            f"{r['onset']:6.3f} | {r['bass']:6.3f} | {kept}"
+            f"{r['onset']:6.3f} | {r['bass']:6.3f} | {bar:>3} | {kept}"
         )
     return "\n".join(lines)
+
+
+def analyzer_kwargs(args: argparse.Namespace) -> dict:
+    """Keyword arguments for ``analyze_beats`` from parsed CLI options."""
+    return dict(
+        beat_step=args.beat_step,
+        min_interval=args.min_interval,
+        beat_offset=args.beat_offset,
+        min_energy=args.min_energy,
+        start_bpm=args.start_bpm,
+        mode=args.mode,
+        min_level_db=args.min_level_db,
+        debug=args.debug or args.dry_run or bool(args.export_markers),
+        target=args.target,
+        min_bass=args.min_bass,
+        snares=args.snares,
+        snare_min_db=args.snare_min_db,
+        snare_bass_min=args.snare_bass_min,
+        snare_bass_max=args.snare_bass_max,
+        double_hit_interval=args.double_hit_interval,
+        snare_after_min=args.snare_after_min,
+        snare_after_max=args.snare_after_max,
+        cut_on=args.cut_on,
+    )
+
+
+def needs_stems(args: argparse.Namespace) -> bool:
+    return bool(args.stems or args.analyze_on != "mix")
+
+
+def run_analysis(args: argparse.Namespace, log=print) -> dict:
+    """Full analysis pipeline for parsed options: stems, beat tracker, ``analyze_beats``.
+
+    Returns the ``analyze_beats`` result, plus ``stems`` (``{name: path}``)
+    when stems were separated. Raises ``MissingDependencyError`` (a
+    ``RuntimeError``) when an AI flag is used without its optional package.
+    """
+    stems = None
+    if needs_stems(args):
+        from src.ai import stems as stems_mod
+
+        log(f"Separating stems (htdemucs, cached in {args.stems_dir}) ...")
+        stems = {k: str(v) for k, v in stems_mod.separate(args.audio, args.stems_dir).items()}
+    analysis_audio = stems[args.analyze_on] if stems and args.analyze_on != "mix" else None
+
+    beats = None
+    if args.beat_tracker != "librosa":
+        from src.ai import beat_tracking
+
+        # Neural trackers listen to the mix (or the chosen stem, like the analyzer).
+        beats = beat_tracking.track(analysis_audio or args.audio, args.beat_tracker)
+
+    kwargs = analyzer_kwargs(args)
+    if analysis_audio:
+        kwargs["analysis_audio"] = analysis_audio
+    if beats is not None:
+        kwargs["beats"] = beats
+    analysis = analyze_beats(args.audio, **kwargs)
+    if stems:
+        analysis["stems"] = stems
+    return analysis
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,32 +396,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.save_only:
             return 0
     try:
-        analysis = analyze_beats(
-            args.audio,
-            beat_step=args.beat_step,
-            min_interval=args.min_interval,
-            beat_offset=args.beat_offset,
-            min_energy=args.min_energy,
-            start_bpm=args.start_bpm,
-            mode=args.mode,
-            min_level_db=args.min_level_db,
-            debug=args.debug or args.dry_run or bool(args.export_markers),
-            target=args.target,
-            min_bass=args.min_bass,
-            snares=args.snares,
-            snare_min_db=args.snare_min_db,
-            snare_bass_min=args.snare_bass_min,
-            snare_bass_max=args.snare_bass_max,
-            double_hit_interval=args.double_hit_interval,
-            snare_after_min=args.snare_after_min,
-            snare_after_max=args.snare_after_max,
-        )
+        analysis = run_analysis(args)
         if args.debug or args.dry_run:
             print(format_debug_table(analysis.get("debug", [])))
         print(
             f"BPM: {analysis['bpm']:.2f} | duration: {analysis['duration']:.2f}s | "
             f"segments: {analysis['clip_count']}"
         )
+        if analysis.get("downbeats") and (args.debug or args.dry_run):
+            tracker = analysis.get("beat_tracker", "librosa")
+            print(f"Downbeats ({len(analysis['downbeats'])}, {tracker}): "
+                  + ", ".join(f"{t:.3f}" for t in analysis["downbeats"]))
         interior = analysis["cut_points"][1:-1]
         if args.click:
             print(f"Wrote click track {write_click_track(args.audio, interior, args.click)}")
@@ -366,7 +436,6 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(f"Wrote {output}")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

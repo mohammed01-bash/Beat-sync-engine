@@ -99,7 +99,7 @@ def test_csv_rows_and_timecodes(tmp_path):
     paths = export_markers(_analysis(drops=[(30.0, 45.5)]), tmp_path, 30, _audio(tmp_path))
     with open(paths["csv"], newline="") as fh:
         rows = list(csv.DictReader(fh))
-    assert list(rows[0]) == ["time_s", "timecode", "type", "level_db", "bass"]
+    assert list(rows[0]) == ["time_s", "timecode", "type", "level_db", "bass", "label"]
     assert [(r["time_s"], r["timecode"], r["type"]) for r in rows] == [
         ("0.500", "00:00:00:15", "cut"), ("1.000", "00:00:01:00", "cut"),
         ("30.000", "00:00:30:00", "drop_start"), ("45.500", "00:00:45:15", "drop_end"),
@@ -199,7 +199,7 @@ def test_no_cuts_still_writes_valid_files(tmp_path):
                            tmp_path, 30, _audio(tmp_path))
     assert ET.parse(paths["fcpxml"]).getroot().findall(".//marker") == []
     assert json.loads(paths["json"].read_text())["markers"] == []
-    assert paths["csv"].read_text().strip() == "time_s,timecode,type,level_db,bass"
+    assert paths["csv"].read_text().strip() == "time_s,timecode,type,level_db,bass,label"
 
 
 def test_unreadable_audio_uses_defaults(tmp_path):

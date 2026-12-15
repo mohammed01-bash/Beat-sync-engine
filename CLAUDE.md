@@ -12,3 +12,4 @@
 - **Fast sync checks:** prefer `--dry-run` or `--click FILE.wav` over rendering when tuning cut parameters.
 - **Clip planning:** `plan_segments` defaults to continuity (cursor continues across visits); `--restart-clips` keeps the previous round-robin behavior, which the older tests in `tests/test_video_builder.py` pin with `restart_clips=True`.
 - **Marker export:** `src/marker_export.py` must stay frame-consistent with the renderer (`round(t * fps)`); tests parse the FCPXML with `xml.etree` and check rational times are on frame boundaries.
+- **Optional AI deps:** anything in `src/ai/` must import torch/demucs/beat_this/madmom lazily via `src.ai.require`, so the core works without `requirements-ai.txt`. Unit tests mock the models (`tests/ai_fakes.py`, fake modules in `sys.modules`) and must not download weights. Stems are cached in `.cache/stems/` (git-ignored).

@@ -9,6 +9,9 @@ import numpy as np
 
 MODES = ("beats", "spikes", "drops")
 TARGETS = ("full", "bass")
+CUT_ON = ("beats", "downbeats")
+BEATS_PER_BAR = 4  # librosa downbeat estimate: one downbeat every 4 beats
+DOWNBEAT_TOLERANCE = 0.07  # debug: a candidate this close to a downbeat is marked
 HOP_LENGTH = 512
 
 # Peak-picking windows (in onset-envelope frames) for spike detection.
@@ -57,6 +60,7 @@ class _Candidate:
     reason: str | None = None  # None = kept, else why it was dropped
     tag: str | None = None  # why a kept candidate was kept by a secondary rule (e.g. "snare")
     cut_time: float = 0.0  # time after beat_offset
+    downbeat: bool = False  # lies on (or within DOWNBEAT_TOLERANCE of) a downbeat
 
 
 def _onset_envelope(y_percussive: np.ndarray, sr: int) -> np.ndarray:
@@ -299,6 +303,7 @@ def _debug_rows(cands: list[_Candidate], cut_points: list[float]) -> list[dict]:
             "bass": round(c.bass, 4),
             "kept": c.reason is None,
             "reason": c.reason or c.tag or "",
+            "downbeat": c.downbeat,
         })
     return rows
 
@@ -463,6 +468,9 @@ def analyze_beats(
     double_hit_interval: float | None = None,
     snare_after_min: float = DEFAULT_SNARE_AFTER_MIN,
     snare_after_max: float = DEFAULT_SNARE_AFTER_MAX,
+    analysis_audio: str | None = None,
+    beats: dict | None = None,
+    cut_on: str = "beats",
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
 
@@ -530,13 +538,31 @@ def analyze_beats(
             they are at least this far apart; the later one's debug reason
             is ``"double hit"``. Each kick pairs at most once. ``None``
             (default) equals ``min_interval``, i.e. no double hits.
+        analysis_audio: Optional path of the signal to analyze instead of
+            ``audio_path`` (e.g. a Demucs stem). Onsets, beats, levels and the
+            bass band all come from it, after scaling it so its peak equals
+            the mix's peak (level gates keep their meaning); ``duration``
+            always comes from ``audio_path``.
+        beats: Optional external beat tracking, ``{"bpm": float, "beats":
+            [...], "downbeats": [...]}`` (seconds), replacing librosa's
+            ``beat_track`` in ``beats``/``drops`` modes and marking downbeats in
+            every mode.
+        cut_on: ``"beats"`` (default) or ``"downbeats"``: in ``beats`` mode,
+            cut candidates are the downbeats only (then ``beat_step``
+            applies). Without external downbeats, librosa downbeats are
+            estimated as every 4th beat, phase chosen by the strongest summed
+            onset + bass (only with ``debug`` or ``cut_on="downbeats"``;
+            otherwise ``downbeats`` is empty).
 
     Returns:
         dict with ``bpm`` (float), ``duration`` (float, seconds),
         ``cut_points`` (list of floats from 0.0 to duration) and
         ``clip_count`` (``len(cut_points) - 1``). ``drops`` mode also returns
         ``drops``: the detected ``[(drop_start, drop_end), ...]`` intervals
-        (start snapped to a beat, before ``beat_offset``).
+        (start snapped to a beat, before ``beat_offset``). When beats are
+        known (``beats``/``drops`` modes, or external ``beats``) the result
+        also has ``beats``, ``downbeats`` (seconds, before ``beat_offset``)
+        and ``beat_tracker`` (``"librosa"`` or the external tracker name).
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
@@ -566,12 +592,24 @@ def analyze_beats(
         raise ValueError("snare_after_min and snare_after_max must be finite and >= 0")
     if snare_after_min > snare_after_max:
         raise ValueError("snare_after_min must be <= snare_after_max")
+    if cut_on not in CUT_ON:
+        raise ValueError(f"cut_on must be one of {CUT_ON}, got {cut_on!r}")
     snare_rule = (snare_min_db, snare_bass_min, snare_bass_max) if snares and mode == "spikes" else None
     gates_set = min_level_db is not None or min_bass > 0.0
     level_gate = DEFAULT_MIN_LEVEL_DB if min_level_db is None else min_level_db
 
-    y, sr = librosa.load(audio_path, sr=None, mono=True)
+    y, sr = librosa.load(analysis_audio or audio_path, sr=None, mono=True)
     duration = float(librosa.get_duration(y=y, sr=sr))
+    if analysis_audio:
+        # Duration comes from the mix; the stem is peak-matched to the mix so
+        # dBFS level gates (min_level_db, snare_min_db) mean the same thing.
+        y_mix, sr_mix = librosa.load(audio_path, sr=None, mono=True)
+        duration = float(librosa.get_duration(y=y_mix, sr=sr_mix))
+        y = y[: int(np.ceil(duration * sr))]
+        stem_peak = float(np.max(np.abs(y))) if y.size else 0.0
+        if stem_peak > 1e-9:
+            y = y * (float(np.max(np.abs(y_mix))) / stem_peak)
+        del y_mix
     if duration <= 0:
         raise ValueError(f"Audio file has no content: {audio_path}")
 
@@ -587,6 +625,9 @@ def analyze_beats(
     bass_norm = _global_normalize(bass_raw)
 
     extra: dict = {}
+    downbeat_times = np.zeros(0)
+    if beats is not None:
+        downbeat_times = np.asarray(beats.get("downbeats") or [], dtype=float)
     if mode == "spikes":
         if target == "bass":
             onset_norm = _global_normalize(_bass_onset_envelope(y_percussive, sr))
@@ -611,8 +652,20 @@ def analyze_beats(
                     c.tag, c.gap = "double hit", dhi
                 prev = c.time
     else:
-        tempo, beat_times = _track_beats(onset_env, sr, start_bpm)
-        bpm = tempo
+        if beats is not None:
+            beat_times = np.asarray(beats.get("beats") or [], dtype=float)
+            bpm = float(beats.get("bpm") or _bpm_from_beats(beat_times))
+            tracker = beats.get("tracker", "external")
+        else:
+            bpm, beat_times = _track_beats(onset_env, sr, start_bpm)
+            tracker = "librosa"
+        if downbeat_times.size == 0 and (debug or cut_on == "downbeats"):
+            if bass_raw.size == 0:
+                bass_raw = _bass_band(y, sr)
+                bass_norm = _global_normalize(bass_raw)
+            downbeat_times = _estimate_downbeats(beat_times, onset_norm, bass_norm, sr)
+        extra.update(beats=[round(float(t), 6) for t in beat_times],
+                     downbeats=[round(float(t), 6) for t in downbeat_times], beat_tracker=tracker)
         if mode == "drops":
             drops = _detect_drop_sections(_smooth(bass_raw, sr), sr, duration)
             times_kinds, snapped = _drop_cut_times(beat_times, drops, bass_raw, sr, every_beat=gates_set)
@@ -629,10 +682,18 @@ def analyze_beats(
             extra["drops"] = [(round(s, 6), round(e, 6)) for s, e in snapped]
         else:
             gap = 0.0 if min_interval is None else min_interval
-            cands = _make_candidates(beat_times[::beat_step], y, sr, onset_norm, bass_norm, gap=gap)
+            grid = downbeat_times if cut_on == "downbeats" else beat_times
+            cands = _make_candidates(grid[::beat_step], y, sr, onset_norm, bass_norm, gap=gap)
             # Level gate only when passed explicitly; ``None`` keeps every beat.
             _gate(cands, min_energy, 0.0, min_level_db)
 
+    if beats is not None and mode == "spikes":
+        extra.update(beats=[round(float(t), 6) for t in beats.get("beats") or []],
+                     downbeats=[round(float(t), 6) for t in downbeat_times],
+                     beat_tracker=beats.get("tracker", "external"))
+    if downbeat_times.size:
+        for c in cands:
+            c.downbeat = bool(np.min(np.abs(downbeat_times - c.time)) <= DOWNBEAT_TOLERANCE)
     cut_points = _space_cuts(cands, duration, beat_offset)
     if snare_rule is not None:
         cut_points = _add_timed_snares(cands, cut_points, duration, snare_after_min, snare_after_max, snare_min_db)
@@ -656,3 +717,29 @@ def _track_beats(onset_env: np.ndarray, sr: int, start_bpm: float | None) -> tup
     tempo, beat_frames = librosa.beat.beat_track(**track_kwargs)
     beat_frames = np.asarray(beat_frames, dtype=int)
     return float(np.atleast_1d(tempo)[0]), librosa.frames_to_time(beat_frames, sr=sr, hop_length=HOP_LENGTH)
+
+
+def _bpm_from_beats(beat_times: np.ndarray) -> float:
+    """Tempo from the median inter-beat interval (``0.0`` with fewer than two beats)."""
+    if beat_times.size < 2:
+        return 0.0
+    period = float(np.median(np.diff(beat_times)))
+    return 60.0 / period if period > 0 else 0.0
+
+
+def _estimate_downbeats(beat_times: np.ndarray, onset_norm: np.ndarray, bass_norm: np.ndarray,
+                        sr: int, beats_per_bar: int = BEATS_PER_BAR) -> np.ndarray:
+    """Every ``beats_per_bar``-th beat, phase = the one with the strongest summed onset + bass.
+
+    librosa has no downbeat tracker; bars usually start on the strongest
+    kick, so the phase whose beats carry the most onset and bass energy
+    wins (ties: earliest phase). Fewer beats than one bar: first beat only.
+    """
+    if beat_times.size == 0:
+        return np.zeros(0)
+    if beat_times.size < beats_per_bar:
+        return beat_times[:1].copy()
+    weight = _frame_values(onset_norm, beat_times, sr) + _frame_values(bass_norm, beat_times, sr)
+    scores = [float(np.mean(weight[p::beats_per_bar])) for p in range(beats_per_bar)]
+    phase = int(np.argmax(scores))
+    return beat_times[phase::beats_per_bar].copy()

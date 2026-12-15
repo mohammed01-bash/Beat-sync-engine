@@ -1,4 +1,4 @@
-"""Export cut times (and drop sections) as editor markers: CSV, EDL, FCPXML, JSON + AE script."""
+"""Export cuts, downbeats, drops and sections as editor markers: CSV, EDL, FCPXML, JSON + AE script."""
 
 from __future__ import annotations
 
@@ -18,6 +18,11 @@ JSX_NAME = "import_markers.jsx"
 
 CUT_COLOR = "ResolveColorBlue"
 DROP_COLOR = "ResolveColorRed"
+DOWNBEAT_COLOR = "ResolveColorGreen"
+SECTION_COLOR = "ResolveColorYellow"
+EDL_COLORS = {"cut": CUT_COLOR, "drop": DROP_COLOR, "downbeat": DOWNBEAT_COLOR, "section": SECTION_COLOR}
+SPAN_TYPES = ("drop", "section")  # markers with a duration
+TYPE_ORDER = {"cut": 0, "downbeat": 1, "section": 2, "drop": 3}
 FCPXML_VERSION = "1.9"
 
 _TC_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})[:;](\d{2})$")
@@ -51,36 +56,43 @@ def seconds_to_frames(t: float, fps: int) -> int:
 
 
 def collect_markers(analysis: dict) -> list[dict]:
-    """Interior cuts plus drop sections from an ``analyze_beats`` result.
+    """Markers from an ``analyze_beats`` result (plus optional ``sections``).
 
-    Each marker: ``type`` (``cut``/``drop``), ``time``, ``duration`` (seconds,
-    ``0`` for cuts), ``level_db`` and ``bass`` (from the debug rows of kept
-    candidates when available, else ``None``). Sorted by time; cuts first on ties.
+    Types: ``cut`` (interior cut points), ``downbeat`` (``analysis["downbeats"]``),
+    ``drop`` (``analysis["drops"]`` spans) and ``section`` (``analysis["sections"]``
+    dicts with ``start``/``end``/``label``). Each marker has ``type``, ``time``,
+    ``duration`` (seconds, ``0`` for point markers), ``label``, ``level_db``
+    and ``bass`` (from kept debug rows for cuts, else ``None``) and ``name``.
+    Sorted by time; on ties cuts first, then downbeats, sections, drops.
     """
     rows = {}
     for row in analysis.get("debug") or []:
         if row.get("kept"):
             rows[round(float(row["time"]), 6)] = row
     markers = []
+
+    def add(kind, t, duration=0.0, label="", level=None, bass=None):
+        markers.append({"type": kind, "time": float(t), "duration": float(duration), "label": label,
+                        "level_db": level, "bass": bass})
+
     for t in analysis["cut_points"][1:-1]:
         row = rows.get(round(float(t), 6))
-        markers.append({
-            "type": "cut", "time": float(t), "duration": 0.0,
-            "level_db": None if row is None else float(row["level_db"]),
-            "bass": None if row is None else float(row["bass"]),
-        })
+        add("cut", t, level=None if row is None else float(row["level_db"]),
+            bass=None if row is None else float(row["bass"]))
+    for t in analysis.get("downbeats") or []:
+        if 0.0 <= float(t) < float(analysis["duration"]):
+            add("downbeat", t)
     for start, end in analysis.get("drops") or []:
-        markers.append({"type": "drop", "time": float(start), "duration": float(end) - float(start),
-                        "level_db": None, "bass": None})
-    markers.sort(key=lambda m: (m["time"], m["type"] != "cut"))
-    cut_n = drop_n = 0
+        add("drop", start, float(end) - float(start), label="drop")
+    for sec in analysis.get("sections") or []:
+        add("section", sec["start"], float(sec["end"]) - float(sec["start"]), label=str(sec["label"]))
+    markers.sort(key=lambda m: (m["time"], TYPE_ORDER[m["type"]]))
+    counts = {k: 0 for k in TYPE_ORDER}
     for m in markers:
-        if m["type"] == "cut":
-            cut_n += 1
-            m["name"] = f"Cut {cut_n:03d}"
-        else:
-            drop_n += 1
-            m["name"] = f"Drop {drop_n}"
+        counts[m["type"]] += 1
+        n = counts[m["type"]]
+        m["name"] = {"cut": f"Cut {n:03d}", "downbeat": f"Bar {n:03d}", "drop": f"Drop {n}",
+                     "section": f"{m['label'].capitalize()} (section {n})"}[m["type"]]
     return markers
 
 
@@ -98,18 +110,28 @@ def _fmt(value, digits):
     return "" if value is None else f"{value:.{digits}f}"
 
 
+CSV_COLUMNS = ["time_s", "timecode", "type", "level_db", "bass", "label"]
+
+
 def write_csv(markers: list[dict], path: Path) -> None:
-    """``time_s, timecode, type, level_db, bass``; a drop gives ``drop_start`` and ``drop_end`` rows."""
+    """``time_s, timecode, type, level_db, bass, label``.
+
+    Point markers give one row (``cut``, ``downbeat``); spans give
+    ``<type>_start`` and ``<type>_end`` rows (``drop_*``, ``section_*``) with
+    the section label in ``label``.
+    """
     with open(path, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
-        w.writerow(["time_s", "timecode", "type", "level_db", "bass"])
+        w.writerow(CSV_COLUMNS)
         for m in markers:
-            if m["type"] == "cut":
-                w.writerow([f"{m['time']:.3f}", m["timecode"], "cut", _fmt(m["level_db"], 2), _fmt(m["bass"], 3)])
+            if m["type"] not in SPAN_TYPES:
+                w.writerow([f"{m['time']:.3f}", m["timecode"], m["type"], _fmt(m["level_db"], 2),
+                            _fmt(m["bass"], 3), ""])
             else:
                 end = m["time"] + m["duration"]
-                w.writerow([f"{m['time']:.3f}", m["timecode"], "drop_start", "", ""])
-                w.writerow([f"{end:.3f}", m["end_timecode"], "drop_end", "", ""])
+                label = m["label"] if m["type"] == "section" else ""
+                w.writerow([f"{m['time']:.3f}", m["timecode"], f"{m['type']}_start", "", "", label])
+                w.writerow([f"{end:.3f}", m["end_timecode"], f"{m['type']}_end", "", "", label])
 
 
 def edl_text(markers: list[dict], fps: int, title: str) -> str:
@@ -122,7 +144,7 @@ def edl_text(markers: list[dict], fps: int, title: str) -> str:
     for n, m in enumerate(markers, start=1):
         tc_in = m["timecode"]
         tc_out = m["out_timecode"]
-        color = CUT_COLOR if m["type"] == "cut" else DROP_COLOR
+        color = EDL_COLORS[m["type"]]
         lines.append(f"{n:03d}  001      V     C        {tc_in} {tc_out} {tc_in} {tc_out}  ")
         lines.append(f" |C:{color} |M:{m['name']} |D:{m['duration_frames']}")
         lines.append("")
@@ -143,7 +165,7 @@ def _audio_info(audio_path: str) -> tuple[int, int]:
 
 def fcpxml_tree(markers: list[dict], fps: int, tc_start: int, duration: float,
                 audio_path: str, width: int, height: int, name: str) -> ET.ElementTree:
-    """FCPXML 1.9: one audio asset-clip spanning the song, with a marker per cut/drop."""
+    """FCPXML 1.9: one audio asset-clip spanning the song, with a marker per cut, downbeat, drop and section."""
     total = max(1, seconds_to_frames(duration, fps))
     rate, channels = _audio_info(audio_path)
     root = ET.Element("fcpxml", version=FCPXML_VERSION)
@@ -180,8 +202,10 @@ def fcpxml_tree(markers: list[dict], fps: int, tc_start: int, duration: float,
                  "value": m["name"]}
         if m["level_db"] is not None:
             attrs["note"] = f"level {m['level_db']:.2f} dB, bass {m['bass']:.3f}"
-        elif m["type"] == "drop":
-            attrs["note"] = f"drop {m['time']:.3f}-{m['time'] + m['duration']:.3f} s"
+        elif m["type"] in SPAN_TYPES:
+            attrs["note"] = f"{m['label']} {m['time']:.3f}-{m['time'] + m['duration']:.3f} s"
+        elif m["type"] == "downbeat":
+            attrs["note"] = "downbeat"
         ET.SubElement(clip, "marker", attrs)
     ET.indent(root)
     return ET.ElementTree(root)
@@ -219,7 +243,8 @@ JSX_SCRIPT = r"""// Adds the markers from markers.json (same folder) to the acti
     function makeMarker(m) {
         var mv = new MarkerValue(m.name);
         if (m.duration > 0) { mv.duration = m.duration; }
-        try { mv.label = (m.type === "drop") ? 1 : 8; } catch (e) {}
+        var labels = {"cut": 8, "downbeat": 9, "drop": 1, "section": 2};
+        try { mv.label = labels[m.type] || 8; } catch (e) {}
         return mv;
     }
 
@@ -255,8 +280,8 @@ def export_markers(
 ) -> dict[str, Path]:
     """Write markers.csv, markers.edl, timeline.fcpxml, markers.json and import_markers.jsx.
 
-    Times come from ``analysis`` (``cut_points``, optional ``drops`` and
-    ``debug``); frames use the renderer's ``round(t * fps)`` and timecodes are
+    Times come from ``analysis`` (``cut_points``, optional ``downbeats``,
+    ``drops``, ``sections`` and ``debug``); frames use the renderer's ``round(t * fps)`` and timecodes are
     non-drop ``HH:MM:SS:FF`` at ``fps`` offset by ``timecode_start``.
     """
     if fps <= 0:
@@ -282,8 +307,9 @@ def export_markers(
     payload = {
         "fps": fps, "timecode_start": timecode_start, "duration": float(analysis["duration"]),
         "audio": Path(audio_path).name,
-        "markers": [{k: m[k] for k in ("name", "type", "time", "duration", "frame", "duration_frames",
-                                         "timecode", "level_db", "bass")} for m in markers],
+        "markers": [{k: m[k] for k in ("name", "type", "label", "time", "duration", "frame",
+                                         "duration_frames", "timecode", "level_db", "bass")}
+                    for m in markers],
     }
     paths["json"].write_text(json.dumps(payload, indent=2), encoding="utf-8")
     paths["jsx"].write_text(JSX_SCRIPT, encoding="utf-8")

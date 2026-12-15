@@ -541,7 +541,7 @@ def test_debug_rows_only_when_requested(tmp_path):
     assert "debug" not in analyze_beats(path, mode="spikes")
     result = analyze_beats(path, mode="spikes", min_interval=0.25, min_level_db=-10.0, debug=True)
     rows = result["debug"]
-    assert rows and set(rows[0]) == {"time", "gap", "level_db", "onset", "bass", "kept", "reason"}
+    assert rows and set(rows[0]) == {"time", "gap", "level_db", "onset", "bass", "kept", "reason", "downbeat"}
     reasons = {r["reason"] for r in rows}
     assert "quiet" in reasons and "weaker neighbor" in reasons
     kept = [r["time"] for r in rows if r["kept"]]
