@@ -164,6 +164,14 @@ def build_parser() -> argparse.ArgumentParser:
     ai.add_argument("--section-method", choices=["auto", "allin1", "librosa"], default="auto",
                     help="auto (default): allin1 when installed, else a librosa novelty/energy "
                          "fallback; allin1 or librosa force one.")
+    ai.add_argument("--avoid-vocals", nargs="?", const="shift", default="off",
+                    choices=["off", "shift", "strict"],
+                    help="Vocal-aware cuts on the vocals stem (implies --stems): cuts landing on "
+                         "singing move to the nearest word gap within --vocal-shift-max; "
+                         "'--avoid-vocals strict' drops them when no gap is reachable "
+                         "(default: off; bare --avoid-vocals = shift).")
+    ai.add_argument("--vocal-shift-max", type=float, default=0.08,
+                    help="--avoid-vocals: farthest a cut may move, seconds (default: 0.08).")
     ai.add_argument("--cut-on", choices=["beats", "downbeats"], default="beats",
                     help="beats mode: cut on every beat (default) or on downbeats only "
                          "(--beat-step then counts bars).")
@@ -302,6 +310,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--double-hit-interval must be >= 0")
     if args.min_level_db is not None and not math.isfinite(args.min_level_db):
         parser.error("--min-level-db must be a finite number")
+    if not (math.isfinite(args.vocal_shift_max) and args.vocal_shift_max >= 0):
+        parser.error("--vocal-shift-max must be a finite number >= 0")
     if not (math.isfinite(args.min_clip_remain) and args.min_clip_remain >= 0):
         parser.error("--min-clip-remain must be a finite number >= 0")
     if args.fps <= 0:
@@ -358,7 +368,7 @@ def analyzer_kwargs(args: argparse.Namespace) -> dict:
 
 
 def needs_stems(args: argparse.Namespace) -> bool:
-    return bool(args.stems or args.analyze_on != "mix")
+    return bool(args.stems or args.analyze_on != "mix" or args.avoid_vocals != "off")
 
 
 def run_analysis(args: argparse.Namespace, log=print) -> dict:
@@ -391,6 +401,11 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
     analysis = analyze_beats(args.audio, **kwargs)
     if stems:
         analysis["stems"] = stems
+    if args.avoid_vocals != "off":
+        from src.vocal_cuts import apply_to_analysis
+
+        apply_to_analysis(analysis, stems["vocals"], args.avoid_vocals, args.vocal_shift_max,
+                          args.min_interval)
     if args.sections:
         from src.sections import detect_sections
 
@@ -421,6 +436,11 @@ def main(argv: list[str] | None = None) -> int:
             tracker = analysis.get("beat_tracker", "librosa")
             print(f"Downbeats ({len(analysis['downbeats'])}, {tracker}): "
                   + ", ".join(f"{t:.3f}" for t in analysis["downbeats"]))
+        if "vocal_cuts" in analysis:
+            acts = [r["action"] for r in analysis["vocal_cuts"]]
+            print(f"Vocals ({args.avoid_vocals}, active {analysis['vocal_activity_ratio']:.0%} of the song): "
+                  f"{acts.count('shifted')} cuts shifted to gaps, {acts.count('kept')} kept on vocals, "
+                  f"{acts.count('dropped')} dropped, {acts.count('clear')} clear")
         if analysis.get("sections"):
             print(f"Sections ({analysis['section_method']}): " + ", ".join(
                 f"{s['start']:.2f}-{s['end']:.2f} {s['label']}" for s in analysis["sections"]))
