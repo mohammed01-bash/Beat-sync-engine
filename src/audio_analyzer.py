@@ -359,6 +359,7 @@ DEFAULT_GATE_PERCENTILE = 45.0  # inserted --subdivide points
 DEFAULT_GATE_MAIN_PERCENTILE = 0.0  # main points (beats)
 STRENGTH_FLOOR_DB = -30.0  # --gate relative: levels map linearly from this (0) to 0 dBFS (1)
 STRENGTH_ONSET_WEIGHT = 0.25  # the rest is the level, which separates real hits better
+GATE_MEDIAN_FLOOR = 0.5  # --gate relative: a point also needs this fraction of its group's median
 DENSITIES = ("half", "beats", "sub")
 
 
@@ -379,10 +380,13 @@ def _relative_gate(cands: list[_Candidate], percentile: float,
 
     Groups are main points (``sub == 0``, ``main_percentile``) and inserted
     ``--subdivide`` points (``sub > 0``, ``percentile``), each with its own
-    threshold, so a sub point must be strong for a sub point. Only candidates still alive are measured and gated;
-    hard (drop-start) cuts are exempt. A candidate is kept when its
-    strength is ``>=`` the threshold. Returns ``{group: {"threshold",
-    "count", "kept"}}`` for the groups that have candidates.
+    threshold, so a sub point must be strong for a sub point. The threshold
+    is never below ``GATE_MEDIAN_FLOOR`` x the group's median strength, so
+    even at percentile 0 a beat with (almost) no drum on it is dropped.
+    Only candidates still alive are measured and gated; hard (drop-start)
+    cuts are exempt. A candidate is kept when its strength is ``>=`` the
+    threshold. Returns ``{group: {"percentile", "threshold", "count",
+    "kept"}}`` for the groups that have candidates.
     """
     out: dict = {}
     for c in cands:
@@ -392,7 +396,8 @@ def _relative_gate(cands: list[_Candidate], percentile: float,
         pool = [c for c in cands if c.reason is None and not c.hard and member(c)]
         if not pool:
             continue
-        thr = float(np.percentile([c.strength for c in pool], pct))
+        strengths = [c.strength for c in pool]
+        thr = max(float(np.percentile(strengths, pct)), GATE_MEDIAN_FLOOR * float(np.median(strengths)))
         for c in pool:
             if c.strength < thr - 1e-12:
                 c.reason = "weak"

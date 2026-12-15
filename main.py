@@ -133,8 +133,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "also drop points whose drum strength (0.25 x normalized onset + 0.75 x "
                              "level mapped from -30..0 dBFS to 0..1, on --gate-source) is below a "
                              "percentile of the song's own strengths, computed separately for beats "
-                             "(--gate-main-percentile) and --subdivide points (--gate-percentile); "
-                             "debug reason 'weak', column 'Str'.")
+                             "(--gate-main-percentile) and --subdivide points (--gate-percentile), "
+                             "and never below half of that group's median; debug reason 'weak', "
+                             "column 'Str'.")
     parser.add_argument("--gate-percentile", type=float, default=DEFAULT_GATE_PERCENTILE, metavar="P",
                         help=f"--gate relative: percentile 0-100 of the sub points' strengths a sub "
                              f"point must reach (default: {DEFAULT_GATE_PERCENTILE:g}).")

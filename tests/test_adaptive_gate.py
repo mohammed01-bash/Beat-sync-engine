@@ -84,6 +84,19 @@ def test_relative_gate_edges():
     assert [c.reason for c in mixed] == ["weak", None, "weak"]  # P100: only the strongest
 
 
+def test_median_floor_drops_drumless_points_even_at_p0():
+    mains = [_cand(i, 0.6, -3.0) for i in range(6)] + [_cand(9, 0.0, -26.0)]  # no drum on the last
+    g = _relative_gate(mains, 45, main_percentile=0)
+    assert [c.reason for c in mains] == [None] * 6 + ["weak"]
+    assert g["main"]["threshold"] == pytest.approx(aa.GATE_MEDIAN_FLOOR * mains[0].strength, abs=1e-4)
+
+
+def test_median_floor_keeps_uniform_groups():
+    same = [_cand(i, 0.1, -25.0) for i in range(4)]  # weak but all alike: nothing stands out
+    _relative_gate(same, 45, 0)
+    assert all(c.reason is None for c in same)
+
+
 def test_relative_gate_skips_dropped_and_hard_candidates():
     dropped = _cand(1, 0.0, -50.0, reason="quiet")
     hard = _cand(2, 0.0, -50.0, hard=True)
@@ -230,7 +243,9 @@ def test_relative_gate_in_analysis(songs):
                       gate_main_percentile=0, debug=True, gate_audio=songs["drums"], gate_source="drums")
     g = r["gate"]
     assert g["mode"] == "relative" and set(g["groups"]) == {"main", "sub"}
-    assert g["groups"]["main"]["kept"] == g["groups"]["main"]["count"] == len(BEATS)
+    main = g["groups"]["main"]
+    assert main["count"] == len(BEATS) and main["kept"] == len(BEATS[::2])  # odd beats: no drum, below the floor
+    assert [x["time"] for x in r["debug"] if x["kept"] and not x.get("sub")] == BEATS[::2]
     kept_subs = [x["time"] for x in r["debug"] if x["kept"] and x.get("sub")]
     assert kept_subs and all(t < 4.0 for t in kept_subs)  # only the subs the drums stem plays
     assert all(x["strength"] is not None for x in r["debug"])
