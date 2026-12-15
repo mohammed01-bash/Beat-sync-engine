@@ -60,6 +60,45 @@ def best_tracker() -> tuple[str, str]:
                        "a 3:2 tempo, check the result")
 
 
+AUTO_SNAP_MS = 40.0
+AUTO_LEAD_FRAMES = 2
+
+
+def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict | None = None) -> list[AutoChoice]:
+    """The fixed adaptive settings ``--auto`` turns on, as table rows.
+
+    Beat This! tracker, drums-stem gate source, relative gate, section
+    density, 40 ms onset snap and a 2-frame lead. Beat This! falls back to
+    ``best_tracker`` and the drums stem to the mix when their optional
+    packages are missing. Options in ``user_set`` keep the user's value.
+    """
+    user_values = user_values or {}
+    if available("beat_this.inference"):
+        tracker = ("beatthis", "Beat This! neural beats + downbeats")
+    else:
+        name, why = best_tracker()
+        tracker = (name, "Beat This! not installed; " + why)
+    if available("demucs.pretrained"):
+        source = ("drums", "Level/Onset from the Demucs drums stem: vocals and synths cannot pass")
+    else:
+        source = ("mix", "Demucs not installed (requirements-ai.txt): gate measured on the mix")
+    rows = [
+        ("beat_tracker", *tracker),
+        ("gate_source", *source),
+        ("gate", "relative", "keep points above the song's own strength percentile, beats and sub points apart"),
+        ("density", "auto", "section energy picks every 2nd beat / beats / beats + sub points"),
+        ("snap_to_onset", AUTO_SNAP_MS, "move kept cuts to the strongest drum hit within +/-40 ms"),
+        ("lead_frames", AUTO_LEAD_FRAMES, "new shot on screen 2 frames before the hit"),
+    ]
+    out = []
+    for dest, value, why in rows:
+        if dest in user_set:
+            out.append(AutoChoice(dest, user_values.get(dest), why, user_values.get(dest), True))
+        else:
+            out.append(AutoChoice(dest, value, why))
+    return out
+
+
 def half_double_check(beat_times: np.ndarray, onset_norm: np.ndarray, sr: int, bpm: float) -> tuple[float, float, str]:
     """``(tempo, offbeat_ratio, reason)``: is the tracked tempo the pulse, or its double?
 
@@ -95,7 +134,7 @@ def half_double_check(beat_times: np.ndarray, onset_norm: np.ndarray, sr: int, b
 def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = frozenset(),
            user_values: dict | None = None, beats: dict | None = None,
            tracker: tuple[str, str | None] | None = None,
-           analysis_audio: str | None = None) -> AutoResult:
+           analysis_audio: str | None = None, adaptive: dict | None = None) -> AutoResult:
     """Analyze ``audio_path`` and choose settings for ``style``.
 
     ``user_set`` holds dest names set explicitly (command line or preset):
@@ -106,8 +145,12 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
     ``analysis_audio`` (a stem) is measured instead of the mix, peak-matched
     to the mix exactly like ``analyze_beats`` does, so the chosen level gate
     fits the signal that will be analyzed. ``tracker`` = ``(name, why)`` adds a ``beat_tracker`` row (``why`` ``None``:
-    no row, the tracker was chosen by the user).
+    no row, the tracker was chosen by the user). ``adaptive`` holds the effective
+    ``gate`` and ``density``: ``density="auto"`` forces beats mode and spacing
+    for its sub points, ``gate="relative"`` leaves ``min_level_db`` unset
+    (the percentile gate replaces it).
     """
+    adaptive = adaptive or {}
     if style not in STYLES:
         raise ValueError(f"style must be one of {STYLES}, got {style!r}")
     user_values = user_values or {}
@@ -153,7 +196,13 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
     if tracker is not None and tracker[1] is not None:
         add("beat_tracker", tracker[0], tracker[1])
     sub = int(user_values.get("subdivide") or 1) if "subdivide" in user_set else 1
-    if sub > 1:
+    density_auto = adaptive.get("density") == "auto"
+    if density_auto:
+        sub = max(sub, 2)
+    if density_auto:
+        mode = "beats"
+        mode_why = "--density auto needs the beat grid (sub points in loud sections)"
+    elif sub > 1:
         mode = "beats"
         mode_why = f"your --subdivide {sub} needs the beat grid"
     elif drops and style != "smooth":
@@ -175,7 +224,9 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
         times = aa._subdivide(beat_times, sub)[0] if effective_mode == "beats" else beat_times
         kind = "beats" if sub == 1 or effective_mode != "beats" else f"1/{sub}-beat points"
     levels = aa._peak_levels_db(y, sr, times) if len(times) else np.zeros(0)
-    if levels.size:
+    if adaptive.get("gate") == "relative":
+        add("min_level_db", None, "--gate relative: the per-song strength percentile replaces the level gate")
+    elif levels.size:
         pct = table["level_pct"]
         gate = round(float(np.percentile(levels, pct)), 1)
         add("min_level_db", gate,
@@ -192,7 +243,9 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
         add("min_interval", mi, f"{table['interval_beats']} x beat period {period:.3f}s at {tempo:.1f} BPM"
             + (f" / --subdivide {div}" if div > 1 else ""))
 
-    if effective_mode == "beats":
+    if effective_mode == "beats" and density_auto:
+        add("beat_step", 1, "--density auto sets the pacing per section (the step would count sub points)")
+    elif effective_mode == "beats":
         step = table["beat_step"]
         add("beat_step", step, "cut every beat" if step == 1 else f"cut every {step} beats ({style} style)")
     return result

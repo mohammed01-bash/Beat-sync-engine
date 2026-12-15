@@ -63,6 +63,8 @@ class _Candidate:
     downbeat: bool = False  # lies on (or within DOWNBEAT_TOLERANCE of) a downbeat
     sub: int = 0  # --subdivide: k for the k-th inserted point after a beat (0 = on the beat)
     snap_ms: float = 0.0  # --snap-to-onset: how far the kept cut was moved (milliseconds)
+    strength: float | None = None  # --gate relative: drum strength (onset + level) on the gate source
+    lead: int = 0  # --lead-frames: frames the kept cut was actually moved earlier
 
 
 def _onset_envelope(y_percussive: np.ndarray, sr: int) -> np.ndarray:
@@ -142,7 +144,12 @@ def _frame_values(env: np.ndarray, times, sr: int) -> np.ndarray:
     return env[frames]
 
 
-def _make_candidates(times, y, sr, onset_norm, bass_norm, **fields) -> list[_Candidate]:
+def _meas(y, onset_norm, y_gate, onset_gate):
+    """``(signal, onset envelope)`` candidates are measured on: the gate source when given."""
+    return (y, onset_norm) if y_gate is None else (y_gate, onset_gate)
+
+
+def _make_candidates(times, y, onset_norm, sr, bass_norm, **fields) -> list[_Candidate]:
     times = np.asarray(times, dtype=float)
     onset = _frame_values(onset_norm, times, sr)
     bass = _frame_values(bass_norm, times, sr)
@@ -345,6 +352,109 @@ def _snap_cuts(
     return [0.0] + [round(c.cut_time, 6) for c in kept] + [round(duration, 6)]
 
 
+GATES = ("absolute", "relative")
+# --gate relative percentiles, tuned on presets/why20sec_perfect.yaml (ADAPTIVE_REPORT.md):
+# that edit keeps every beat and only the strong 8th notes, so beats get no percentile cut.
+DEFAULT_GATE_PERCENTILE = 45.0  # inserted --subdivide points
+DEFAULT_GATE_MAIN_PERCENTILE = 0.0  # main points (beats)
+STRENGTH_FLOOR_DB = -30.0  # --gate relative: levels map linearly from this (0) to 0 dBFS (1)
+STRENGTH_ONSET_WEIGHT = 0.25  # the rest is the level, which separates real hits better
+DENSITIES = ("half", "beats", "sub")
+
+
+def drum_strength(onset: float, level_db: float) -> float:
+    """``--gate relative`` strength in ``[0, 1]``: weighted onset plus level.
+
+    ``STRENGTH_ONSET_WEIGHT`` x the normalized onset plus the rest x the level
+    mapped linearly from ``STRENGTH_FLOOR_DB`` (0) to 0 dBFS (1), so a loud,
+    sharp hit scores near 1 and a quiet, smeared point near 0.
+    """
+    level = min(max((level_db - STRENGTH_FLOOR_DB) / -STRENGTH_FLOOR_DB, 0.0), 1.0)
+    return STRENGTH_ONSET_WEIGHT * float(onset) + (1.0 - STRENGTH_ONSET_WEIGHT) * level
+
+
+def _relative_gate(cands: list[_Candidate], percentile: float,
+                   main_percentile: float = DEFAULT_GATE_MAIN_PERCENTILE) -> dict:
+    """Drop candidates weaker than a percentile of their own group's strengths.
+
+    Groups are main points (``sub == 0``, ``main_percentile``) and inserted
+    ``--subdivide`` points (``sub > 0``, ``percentile``), each with its own
+    threshold, so a sub point must be strong for a sub point. Only candidates still alive are measured and gated;
+    hard (drop-start) cuts are exempt. A candidate is kept when its
+    strength is ``>=`` the threshold. Returns ``{group: {"threshold",
+    "count", "kept"}}`` for the groups that have candidates.
+    """
+    out: dict = {}
+    for c in cands:
+        c.strength = drum_strength(c.onset, c.level_db)
+    for group, member, pct in (("main", lambda c: c.sub == 0, main_percentile),
+                               ("sub", lambda c: c.sub > 0, percentile)):
+        pool = [c for c in cands if c.reason is None and not c.hard and member(c)]
+        if not pool:
+            continue
+        thr = float(np.percentile([c.strength for c in pool], pct))
+        for c in pool:
+            if c.strength < thr - 1e-12:
+                c.reason = "weak"
+        out[group] = {"percentile": pct, "threshold": round(thr, 4), "count": len(pool),
+                      "kept": sum(c.reason is None for c in pool)}
+    return out
+
+
+def _apply_density(cands: list[_Candidate], sections: list[dict], downbeats: np.ndarray) -> None:
+    """``--density auto``: drop grid points a section's density does not use (reason ``density``).
+
+    ``sections`` are ``{"start", "end", "density"}`` with density ``sub``
+    (beats and inserted points), ``beats`` (beats only) or ``half`` (every
+    2nd beat, phased so downbeats stay). A point belongs to the section
+    containing its detection time (the last section also owns its end);
+    points outside every section keep all points.
+    """
+    if not sections:
+        return
+    mains = sorted((c for c in cands if c.sub == 0), key=lambda c: c.time)
+    phase = 0
+    if downbeats.size:
+        for i, c in enumerate(mains):
+            if np.min(np.abs(downbeats - c.time)) <= DOWNBEAT_TOLERANCE:
+                phase = i % 2
+                break
+    index = {id(c): i for i, c in enumerate(mains)}
+    last = sections[-1]
+    for c in cands:
+        if c.reason:
+            continue
+        sec = next((s for s in sections if s["start"] <= c.time < s["end"]), None)
+        if sec is None and c.time == last["end"]:
+            sec = last
+        density = sec["density"] if sec else "sub"
+        if c.sub > 0 and density != "sub":
+            c.reason = "density"
+        elif c.sub == 0 and density == "half" and index[id(c)] % 2 != phase:
+            c.reason = "density"
+
+
+def _lead_cuts(cands: list[_Candidate], duration: float, lead_frames: int, fps: float) -> list[float]:
+    """Move every kept cut ``lead_frames`` frames earlier (``--lead-frames``), at ``fps``.
+
+    Works on whole frames of the renderer's quantization (``round(t * fps)``):
+    a cut on frame ``f`` moves to ``f - lead_frames``, but never to frame 0
+    (the start) or onto/before the previous cut's final frame, so cuts never
+    cross or merge; the lead actually applied is stored per candidate.
+    Returns the new ``cut_points``.
+    """
+    kept = sorted((c for c in cands if c.reason is None), key=lambda c: c.cut_time)
+    prev = 0
+    for c in kept:
+        f = round(c.cut_time * fps)
+        new = min(f, max(f - lead_frames, prev + 1))
+        c.lead = f - new
+        if c.lead:
+            c.cut_time -= c.lead / fps
+        prev = max(prev, new)
+    return [0.0] + [round(c.cut_time, 6) for c in kept] + [round(duration, 6)]
+
+
 def _subdivide(times: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
     """Insert ``n - 1`` evenly spaced points between each pair of consecutive times.
 
@@ -363,12 +473,14 @@ def _subdivide(times: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _debug_rows(cands: list[_Candidate], cut_points: list[float], subdivide: int = 1,
-                snap: bool = False) -> list[dict]:
+                snap: bool = False, strength: bool = False, lead: bool = False) -> list[dict]:
     """One row per candidate: time, gap to previous cut, level, onset, bass, kept/reason.
 
     With ``subdivide > 1`` each row also has ``sub`` (0 = tracked beat, k =
     k-th inserted point after it). With ``snap`` rows also have ``snap_ms``
-    (the --snap-to-onset shift of a kept cut, ``None`` for dropped rows)."""
+    (the --snap-to-onset shift of a kept cut, ``None`` for dropped rows). With
+    ``strength`` rows have ``strength`` (--gate relative) and with ``lead``
+    ``lead`` (--lead-frames applied, ``None`` for dropped rows)."""
     rows = []
     for c in sorted(cands, key=lambda c: (c.cut_time, c.time)):
         t = round(c.cut_time, 6)
@@ -387,6 +499,10 @@ def _debug_rows(cands: list[_Candidate], cut_points: list[float], subdivide: int
             rows[-1]["sub"] = c.sub
         if snap:
             rows[-1]["snap_ms"] = round(c.snap_ms, 1) if c.reason is None else None
+        if strength:
+            rows[-1]["strength"] = None if c.strength is None else round(c.strength, 4)
+        if lead:
+            rows[-1]["lead"] = c.lead if c.reason is None else None
     return rows
 
 
@@ -556,6 +672,14 @@ def analyze_beats(
     subdivide: int = 1,
     snap_to_onset: float = 0.0,
     snap_audio: str | None = None,
+    gate_audio: str | None = None,
+    gate_source: str = "mix",
+    gate: str = "absolute",
+    gate_percentile: float = DEFAULT_GATE_PERCENTILE,
+    gate_main_percentile: float = DEFAULT_GATE_MAIN_PERCENTILE,
+    density: list[dict] | None = None,
+    lead_frames: int = 0,
+    fps: float = 30.0,
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
 
@@ -657,6 +781,32 @@ def analyze_beats(
             even when ``analysis_audio`` is set). Debug rows gain
             ``snap_ms``; the result gains ``snap_to_onset``.
         snap_audio: Optional signal to find snap onsets in (default: the mix).
+        gate_audio: Optional signal (e.g. the Demucs drums stem) on which
+            every candidate's ``onset`` and ``level_db`` are measured, peak-matched
+            to the analyzed signal so dBFS gates keep their meaning; beats,
+            spikes and bass still come from the analyzed signal. Snap onsets
+            then come from it too. ``gate_source`` names it for the result
+            (key ``gate_source``, only when not ``"mix"``).
+        gate: ``"absolute"`` (default) gates only with ``min_level_db`` /
+            ``min_energy``. ``"relative"`` additionally drops candidates whose
+            ``drum_strength`` is below a percentile of their group's strengths:
+            ``gate_main_percentile`` for main points, ``gate_percentile`` for
+            inserted sub points (reason ``weak``). The result gains ``gate`` with the thresholds and
+            debug rows gain ``strength``.
+        gate_percentile: ``0``-``100``, sub points (default ``45``).
+        gate_main_percentile: ``0``-``100``, main points (default ``0``: every
+            main point passes this gate).
+        density: ``beats`` mode only. Sections ``[{"start", "end",
+            "density"}]`` (density ``half``/``beats``/``sub``, see
+            ``_apply_density``); the grid is subdivided by at least 2 and
+            points a section does not use are dropped (reason ``density``)
+            before any other gate. ``None`` (default) changes nothing.
+        lead_frames: ``>= 0`` whole frames at ``fps``. After snapping (and
+            ``beat_offset``), every kept cut moves this many frames earlier,
+            never onto the start or the previous cut (``_lead_cuts``). Debug
+            rows gain ``lead``; the result gains ``lead_frames``/``fps``.
+            ``0`` (default) changes nothing.
+        fps: Output frame rate for ``lead_frames`` (default ``30``).
 
     Returns:
         dict with ``bpm`` (float), ``duration`` (float, seconds),
@@ -703,6 +853,20 @@ def analyze_beats(
         raise ValueError("snap_to_onset must be a finite number of milliseconds >= 0")
     if cut_on not in CUT_ON:
         raise ValueError(f"cut_on must be one of {CUT_ON}, got {cut_on!r}")
+    if gate not in GATES:
+        raise ValueError(f"gate must be one of {GATES}, got {gate!r}")
+    for name, pct in (("gate_percentile", gate_percentile), ("gate_main_percentile", gate_main_percentile)):
+        if not (np.isfinite(pct) and 0.0 <= pct <= 100.0):
+            raise ValueError(f"{name} must be between 0 and 100")
+    if isinstance(lead_frames, bool) or int(lead_frames) != lead_frames or lead_frames < 0:
+        raise ValueError("lead_frames must be an integer >= 0")
+    lead_frames = int(lead_frames)
+    if not (np.isfinite(fps) and fps > 0):
+        raise ValueError("fps must be > 0")
+    if density is not None:
+        for sec in density:
+            if sec.get("density") not in DENSITIES:
+                raise ValueError(f"density must be one of {DENSITIES}, got {sec.get('density')!r}")
     snare_rule = (snare_min_db, snare_bass_min, snare_bass_max) if snares and mode == "spikes" else None
     gates_set = min_level_db is not None or min_bass > 0.0
     level_gate = DEFAULT_MIN_LEVEL_DB if min_level_db is None else min_level_db
@@ -728,6 +892,17 @@ def analyze_beats(
     onset_env = _onset_envelope(y_percussive, sr)
     onset_norm = _global_normalize(onset_env)
 
+    y_gate = onset_gate = None
+    if gate_audio:
+        # Level and onset of each candidate come from the gate signal (e.g. the
+        # drums stem), resampled to ``sr`` and peak-matched like analysis_audio.
+        y_gate, _ = librosa.load(gate_audio, sr=sr, mono=True)
+        y_gate = y_gate[: int(np.ceil(duration * sr))]
+        gate_peak = float(np.max(np.abs(y_gate))) if y_gate.size else 0.0
+        if gate_peak > 1e-9:
+            y_gate = y_gate * (float(np.max(np.abs(y))) / gate_peak)
+        onset_gate = _global_normalize(_onset_envelope(librosa.effects.percussive(y_gate), sr))
+
     # The bass band is computed separately from STFT bins of the full signal.
     need_bass = mode == "drops" or debug or min_bass > 0.0 or snare_rule is not None
     bass_raw = _bass_band(y, sr) if need_bass else np.zeros(0)
@@ -742,7 +917,7 @@ def analyze_beats(
             onset_norm = _global_normalize(_bass_onset_envelope(y_percussive, sr))
         bpm, times = _detect_spikes(onset_norm, sr)
         gap = 0.0 if min_interval is None else min_interval
-        cands = _make_candidates(times, y, sr, onset_norm, bass_norm, gap=gap)
+        cands = _make_candidates(times, *_meas(y, onset_norm, y_gate, onset_gate), sr, bass_norm, gap=gap)
         _gate(cands, min_energy, min_bass, level_gate, snare_rule)
         alive = [c for c in cands if c.reason is None]
         if alive:
@@ -785,19 +960,26 @@ def analyze_beats(
             gaps["hard"] = gaps["inside"]
             cands = []
             for t, kind in times_kinds:
-                cands += _make_candidates([t], y, sr, onset_norm, bass_norm, gap=gaps[kind],
+                cands += _make_candidates([t], *_meas(y, onset_norm, y_gate, onset_gate), sr, bass_norm,
+                                          gap=gaps[kind],
                                           hard=kind == "hard", energy_gated=kind == "outside")
             _gate(cands, min_energy, min_bass, level_gate)
             extra["drops"] = [(round(s, 6), round(e, 6)) for s, e in snapped]
         else:
             gap = 0.0 if min_interval is None else min_interval
             grid = downbeat_times if cut_on == "downbeats" else beat_times
+            if density is not None:
+                subdivide = max(subdivide, 2)
             grid, sub = _subdivide(grid, subdivide)
-            cands = _make_candidates(grid[::beat_step], y, sr, onset_norm, bass_norm, gap=gap)
+            cands = _make_candidates(grid[::beat_step], *_meas(y, onset_norm, y_gate, onset_gate), sr,
+                                     bass_norm, gap=gap)
             for c, k in zip(cands, sub[::beat_step]):
                 c.sub = int(k)
             if subdivide > 1:
                 extra["subdivide"] = subdivide
+            if density is not None:
+                _apply_density(cands, density, downbeat_times)
+                extra["density"] = [dict(s) for s in density]
             # Level gate only when passed explicitly; ``None`` keeps every beat.
             _gate(cands, min_energy, 0.0, min_level_db)
 
@@ -805,6 +987,12 @@ def analyze_beats(
         extra.update(beats=[round(float(t), 6) for t in beats.get("beats") or []],
                      downbeats=[round(float(t), 6) for t in downbeat_times],
                      beat_tracker=beats.get("tracker", "external"))
+    if gate == "relative":
+        extra["gate"] = {"mode": "relative", "percentile": gate_percentile,
+                         "main_percentile": gate_main_percentile,
+                         "groups": _relative_gate(cands, gate_percentile, gate_main_percentile)}
+    if gate_audio:
+        extra["gate_source"] = gate_source
     if downbeat_times.size:
         for c in cands:
             c.downbeat = bool(np.min(np.abs(downbeat_times - c.time)) <= DOWNBEAT_TOLERANCE)
@@ -813,7 +1001,9 @@ def analyze_beats(
         cut_points = _add_timed_snares(cands, cut_points, duration, snare_after_min, snare_after_max, snare_min_db)
     snap = snap_to_onset > 0
     if snap:
-        if snap_audio is None and not analysis_audio:
+        if y_gate is not None:
+            y_snap, sr_snap = y_gate, sr
+        elif snap_audio is None and not analysis_audio:
             y_snap, sr_snap = y, sr
         else:
             y_snap, sr_snap = librosa.load(snap_audio or audio_path, sr=None, mono=True)
@@ -821,6 +1011,9 @@ def analyze_beats(
         cut_points = _snap_cuts(cands, duration, beat_offset, onset_times, onset_strengths,
                                 snap_to_onset / 1000.0)
         extra["snap_to_onset"] = snap_to_onset
+    if lead_frames:
+        cut_points = _lead_cuts(cands, duration, lead_frames, fps)
+        extra.update(lead_frames=lead_frames, fps=fps)
     result = {
         "bpm": round(bpm, 2),
         "duration": round(duration, 6),
@@ -829,7 +1022,8 @@ def analyze_beats(
         **extra,
     }
     if debug:
-        result["debug"] = _debug_rows(cands, cut_points, subdivide if mode == "beats" else 1, snap)
+        result["debug"] = _debug_rows(cands, cut_points, subdivide if mode == "beats" else 1, snap,
+                                      strength=gate == "relative", lead=lead_frames > 0)
     return result
 
 

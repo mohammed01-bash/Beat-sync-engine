@@ -155,9 +155,14 @@ def test_cli_auto_applies_choices(tmp_path, monkeypatch, capsys):
     seen = _capture(monkeypatch)
     assert cli.main(["--audio", path, "--dry-run", "--auto", "--style", "smooth"]) == 0
     out = capsys.readouterr().out
-    assert "Auto settings (style: smooth" in out and "beat-tracker | librosa" in out
-    assert seen["mode"] == "beats" and seen["beat_step"] == 2 and seen["min_level_db"] is not None
-    assert seen["min_interval"] > 0.5
+    rows = {l.split("|")[0].strip(): l.split("|")[1].strip() for l in out.splitlines() if l.count("|") >= 2}
+    assert "Auto settings (style: smooth" in out and rows["beat-tracker"] == "librosa"
+    assert rows["gate-source"] == "mix"  # Demucs "not installed" in these tests
+    assert seen["mode"] == "beats" and seen["beat_step"] == 1  # --density auto sets the pacing
+    assert seen["min_level_db"] is None and seen["gate"] == "relative"  # percentile replaces the level gate
+    assert seen["snap_to_onset"] == 40.0 and seen["lead_frames"] == 2 and "density" in seen
+    assert seen["min_interval"] == pytest.approx(1.9 * 60.0 / float(out.split("tempo ")[1].split()[0]) / 2,
+                                                 abs=0.002)  # smooth spacing over the sub grid
 
 
 def test_cli_explicit_flags_and_presets_win(tmp_path, monkeypatch):

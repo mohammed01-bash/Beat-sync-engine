@@ -10,6 +10,8 @@ from pathlib import Path
 import yaml
 
 from src.audio_analyzer import (
+    DEFAULT_GATE_MAIN_PERCENTILE,
+    DEFAULT_GATE_PERCENTILE,
     DEFAULT_MIN_LEVEL_DB,
     DEFAULT_SNARE_AFTER_MAX,
     DEFAULT_SNARE_AFTER_MIN,
@@ -121,6 +123,35 @@ def build_parser() -> argparse.ArgumentParser:
                              "removed or reordered (of two cuts competing for one onset, the second "
                              "stays on its grid time). --beat-offset is applied after snapping. "
                              "--debug shows the shift (ms) in a 'Snap' column (default: 0, off).")
+    parser.add_argument("--gate-source", choices=["mix", "drums"], default="mix",
+                        help="Signal each candidate's Level and Onset are measured on: the full mix "
+                             "(default) or the Demucs drums stem (separated once and cached in "
+                             "--stems-dir), so vocals and synths stop passing the gates. Beats are "
+                             "still tracked as before; --snap-to-onset then snaps to drum-stem hits.")
+    parser.add_argument("--gate", choices=["absolute", "relative"], default="absolute",
+                        help="absolute (default): only --min-level-db/--min-energy gate. relative: "
+                             "also drop points whose drum strength (0.25 x normalized onset + 0.75 x "
+                             "level mapped from -30..0 dBFS to 0..1, on --gate-source) is below a "
+                             "percentile of the song's own strengths, computed separately for beats "
+                             "(--gate-main-percentile) and --subdivide points (--gate-percentile); "
+                             "debug reason 'weak', column 'Str'.")
+    parser.add_argument("--gate-percentile", type=float, default=DEFAULT_GATE_PERCENTILE, metavar="P",
+                        help=f"--gate relative: percentile 0-100 of the sub points' strengths a sub "
+                             f"point must reach (default: {DEFAULT_GATE_PERCENTILE:g}).")
+    parser.add_argument("--gate-main-percentile", type=float, default=DEFAULT_GATE_MAIN_PERCENTILE,
+                        metavar="P",
+                        help=f"--gate relative: the same for main beats (default: "
+                             f"{DEFAULT_GATE_MAIN_PERCENTILE:g}, every beat passes this gate).")
+    parser.add_argument("--density", choices=["off", "auto"], default="off",
+                        help="beats mode: auto detects sections and their energy; loud/drop sections "
+                             "cut on beats + --subdivide 2 points, normal ones on beats, quiet ones "
+                             "(intro, breakdown) on beats, or every 2nd beat above 120 BPM. --debug "
+                             "prints the section table (default: off).")
+    parser.add_argument("--lead-frames", type=int, default=0, metavar="N",
+                        help="Place every cut N output frames (at --fps) before its hit, after "
+                             "--snap-to-onset and --beat-offset, so the new shot is on screen when "
+                             "the hit lands; never onto the start or the previous cut. --debug shows "
+                             "the frames applied in a 'Lead' column (default: 0, off).")
     parser.add_argument("--min-energy", type=float, default=0.0,
                         help="Drop beats whose onset strength, normalized to the track's peak "
                              "(0.0-1.0), is below this value so quiet passages hold the "
@@ -190,11 +221,13 @@ def build_parser() -> argparse.ArgumentParser:
     ai.add_argument("--vocal-shift-max", type=float, default=0.08,
                     help="--avoid-vocals: farthest a cut may move, seconds (default: 0.08).")
     parser.add_argument("--auto", action=argparse.BooleanOptionalAction, default=False,
-                        help="Analyze the song and choose --mode, --start-bpm (with a half/double "
-                             "tempo check), --min-level-db (a percentile of the song's own hit "
-                             "levels), --min-interval (from the beat period) and --beat-step for "
-                             "--style; prints a table of the values and why. Options you pass, "
-                             "or that a preset sets, are never changed.")
+                        help="Adaptive cuts: --beat-tracker beatthis, --gate-source drums, --gate "
+                             "relative, --density auto, --snap-to-onset 40, --lead-frames 2; then "
+                             "analyze the song for --mode, --start-bpm (with a half/double tempo "
+                             "check), --min-interval (from the beat period) and --beat-step for "
+                             "--style (--min-level-db too when the gate is absolute); prints a table "
+                             "of the values and why. Options you pass, or that a preset sets, are "
+                             "never changed.")
     parser.add_argument("--style", choices=["fast", "medium", "smooth"], default="medium",
                         help="--auto cut density: fast (spikes, dense), medium (every beat), "
                              "smooth (every 2nd beat, longer shots) (default: medium).")
@@ -328,6 +361,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--beat-step must be >= 1")
     if args.subdivide < 1:
         parser.error("--subdivide must be >= 1")
+    for flag, pct in (("--gate-percentile", args.gate_percentile),
+                      ("--gate-main-percentile", args.gate_main_percentile)):
+        if not (math.isfinite(pct) and 0.0 <= pct <= 100.0):
+            parser.error(f"{flag} must be between 0 and 100")
+    if args.lead_frames < 0:
+        parser.error("--lead-frames must be >= 0")
     if not (math.isfinite(args.snap_to_onset) and args.snap_to_onset >= 0):
         parser.error("--snap-to-onset must be a number of milliseconds >= 0")
     if args.min_interval is not None and args.min_interval < 0:
@@ -375,13 +414,19 @@ def format_debug_table(rows: list[dict]) -> str:
     for the k-th inserted point after a tracked beat (blank on the beat).
     With ``--snap-to-onset`` a ``Snap`` column (milliseconds) shows each kept cut's shift
     (blank for dropped candidates); ``Time`` is the final, snapped cut time.
+    ``--gate relative`` adds ``Str`` (drum strength) and ``--lead-frames`` adds ``Lead``
+    (frames applied); ``Time`` is then the final time after the lead.
     """
     subdivide = any("sub" in r for r in rows)
     snap = any("snap_ms" in r for r in rows)
+    strength = any("strength" in r for r in rows)
+    lead = any("lead" in r for r in rows)
     sub_head = f" | {'Sub':>3}" if subdivide else ""
     snap_head = f" | {'Snap':>7}" if snap else ""
+    str_head = f" | {'Str':>5}" if strength else ""
+    lead_head = f" | {'Lead':>4}" if lead else ""
     header = (f"{'Time':>9} | {'Gap':>7} | {'Level(dB)':>9} | {'Onset':>6} | {'Bass':>6} | {'Bar':>3}"
-              f"{sub_head}{snap_head} | Kept")
+              f"{sub_head}{snap_head}{str_head}{lead_head} | Kept")
     lines = [header, "-" * len(header)]
     for r in rows:
         if r["kept"]:
@@ -393,6 +438,12 @@ def format_debug_table(rows: list[dict]) -> str:
         if snap:
             ms = r.get("snap_ms")
             sub += f" | {'' if ms is None else f'{ms:+.1f}':>7}"
+        if strength:
+            st = r.get("strength")
+            sub += f" | {'' if st is None else f'{st:.3f}':>5}"
+        if lead:
+            ld = r.get("lead")
+            sub += f" | {'' if not ld else f'-{ld}':>4}"
         lines.append(
             f"{r['time']:9.3f} | {r['gap']:7.3f} | {r['level_db']:9.2f} | "
             f"{r['onset']:6.3f} | {r['bass']:6.3f} | {bar:>3}{sub} | {kept}"
@@ -423,11 +474,17 @@ def analyzer_kwargs(args: argparse.Namespace) -> dict:
         cut_on=args.cut_on,
         subdivide=args.subdivide,
         snap_to_onset=args.snap_to_onset,
+        gate=args.gate,
+        gate_percentile=args.gate_percentile,
+        gate_main_percentile=args.gate_main_percentile,
+        lead_frames=args.lead_frames,
+        fps=args.fps,
     )
 
 
 def needs_stems(args: argparse.Namespace) -> bool:
-    return bool(args.stems or args.analyze_on != "mix" or args.avoid_vocals != "off")
+    return bool(args.stems or args.analyze_on != "mix" or args.avoid_vocals != "off"
+                or args.gate_source == "drums")
 
 
 def run_analysis(args: argparse.Namespace, log=print) -> dict:
@@ -437,6 +494,13 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
     when stems were separated. Raises ``MissingDependencyError`` (a
     ``RuntimeError``) when an AI flag is used without its optional package.
     """
+    fixed = []
+    if args.auto:
+        from src.auto_settings import adaptive_choices
+
+        user_set = getattr(args, "user_set", frozenset())
+        fixed = adaptive_choices(user_set, {d: getattr(args, d) for d in user_set if hasattr(args, d)})
+        args = argparse.Namespace(**{**vars(args), **{c.dest: c.value for c in fixed if not c.overridden}})
     stems = None
     if needs_stems(args):
         from src.ai import stems as stems_mod
@@ -446,11 +510,7 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
     analysis_audio = stems[args.analyze_on] if stems and args.analyze_on != "mix" else None
 
     beats = None
-    tracker, tracker_why = args.beat_tracker, None
-    if args.auto and "beat_tracker" not in getattr(args, "user_set", frozenset()):
-        from src.auto_settings import best_tracker
-
-        tracker, tracker_why = best_tracker()
+    tracker = args.beat_tracker
     if tracker != "librosa":
         from src.ai import beat_tracking
 
@@ -464,7 +524,9 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         user_set = getattr(args, "user_set", frozenset())
         auto = choose(args.audio, args.style, user_set=user_set,
                       user_values={d: getattr(args, d) for d in user_set if hasattr(args, d)}, beats=beats,
-                      tracker=(tracker, tracker_why), analysis_audio=analysis_audio)
+                      analysis_audio=analysis_audio,
+                      adaptive={"gate": args.gate, "density": args.density})
+        auto.choices[:0] = fixed
         log(format_table(auto))
         args = argparse.Namespace(**{**vars(args), **auto.values()})
     if args.subdivide > 1 and args.mode != "beats":
@@ -476,7 +538,22 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         kwargs["beats"] = beats
     if stems and args.snap_to_onset > 0:
         kwargs["snap_audio"] = stems["drums"]
+    if args.gate_source == "drums":
+        kwargs.update(gate_audio=stems["drums"], gate_source="drums")
+    density_method = None
+    if args.density == "auto":
+        if args.mode == "beats":
+            from src.adaptive import density_sections
+
+            plan, density_method = density_sections(
+                args.audio, args.section_method, beats=(beats or {}).get("beats") or None,
+                downbeats=(beats or {}).get("downbeats") or None)
+            kwargs["density"] = plan
+        else:
+            log(f"Note: --density auto only applies in beats mode; ignored in {args.mode} mode.")
     analysis = analyze_beats(args.audio, **kwargs)
+    if density_method:
+        analysis["density_method"] = density_method
     if stems:
         analysis["stems"] = stems
     if auto is not None:
@@ -497,6 +574,27 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
     return analysis
 
 
+def adaptive_summary(analysis: dict) -> list[str]:
+    """--debug lines for the opt-in adaptive features (nothing when none is on)."""
+    lines = []
+    if analysis.get("gate_source"):
+        lines.append(f"Gate source: {analysis['gate_source']} (Level and Onset measured on the "
+                     f"{analysis['gate_source']} stem)")
+    gate = analysis.get("gate")
+    if gate:
+        parts = [f"{g} P{v['percentile']:g}: strength >= {v['threshold']:.3f} ({v['kept']}/{v['count']} kept)"
+                 for g, v in gate["groups"].items()]
+        lines.append("Gate: relative, per group: " + ("; ".join(parts) if parts else "no candidates"))
+    if analysis.get("density"):
+        from src.adaptive import format_section_table
+
+        lines.append(format_section_table(analysis["density"], analysis.get("density_method", "")))
+    if analysis.get("lead_frames"):
+        lines.append(f"Lead: cuts placed {analysis['lead_frames']} frame(s) at {analysis['fps']:g} fps "
+                     f"before the hit (Time is final)")
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.save_preset:
@@ -508,6 +606,8 @@ def main(argv: list[str] | None = None) -> int:
         analysis = run_analysis(args)
         if args.debug or args.dry_run:
             print(format_debug_table(analysis.get("debug", [])))
+            for line in adaptive_summary(analysis):
+                print(line)
         print(
             f"BPM: {analysis['bpm']:.2f} | duration: {analysis['duration']:.2f}s | "
             f"segments: {analysis['clip_count']}"
