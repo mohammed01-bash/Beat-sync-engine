@@ -63,7 +63,15 @@ def build_parser() -> argparse.ArgumentParser:
                              "sections from 20-150 Hz bass loudness and cuts every 4 beats "
                              "outside drops, every half-beat inside them (default: beats).")
     parser.add_argument("--beat-step", type=int, default=1,
-                        help="Cut on every Nth beat (default: 1; unused in spikes and drops modes).")
+                        help="Cut on every Nth beat (default: 1; unused in spikes and drops modes). "
+                             "With --subdivide it counts the subdivided points.")
+    parser.add_argument("--subdivide", type=int, default=1, metavar="N",
+                        help="beats mode: insert N-1 evenly spaced points between each pair of "
+                             "consecutive tracked beats (any --beat-tracker), e.g. 2 = 8th notes, "
+                             "4 = 16th notes. The new points pass through --min-level-db, "
+                             "--min-energy, --min-interval, --beat-step and --beat-offset like "
+                             "beats and show in --debug (column 'Sub'). With --cut-on downbeats "
+                             "it subdivides the bars. Ignored in spikes/drops modes (default: 1, off).")
     parser.add_argument("--min-interval", type=float, default=None,
                         help="Minimum segment length in seconds, applied exactly as given "
                              "(any value >= 0, including 0). Default: 0.0 in beats/spikes mode; "
@@ -310,6 +318,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(f"the following arguments are required: {', '.join(missing)}")
     if args.beat_step < 1:
         parser.error("--beat-step must be >= 1")
+    if args.subdivide < 1:
+        parser.error("--subdivide must be >= 1")
     if args.min_interval is not None and args.min_interval < 0:
         parser.error("--min-interval must be >= 0")
     if not 0.0 <= args.min_energy <= 1.0:
@@ -351,8 +361,12 @@ def format_debug_table(rows: list[dict]) -> str:
     """Render analyze_beats debug rows as a fixed-width text table.
 
     ``Bar`` shows ``1`` for candidates on a downbeat (first beat of a bar).
+    With ``--subdivide`` rows carry ``sub`` and a ``Sub`` column shows ``+k``
+    for the k-th inserted point after a tracked beat (blank on the beat).
     """
-    header = f"{'Time':>9} | {'Gap':>7} | {'Level(dB)':>9} | {'Onset':>6} | {'Bass':>6} | {'Bar':>3} | Kept"
+    subdivide = any("sub" in r for r in rows)
+    sub_head = f" | {'Sub':>3}" if subdivide else ""
+    header = f"{'Time':>9} | {'Gap':>7} | {'Level(dB)':>9} | {'Onset':>6} | {'Bass':>6} | {'Bar':>3}{sub_head} | Kept"
     lines = [header, "-" * len(header)]
     for r in rows:
         if r["kept"]:
@@ -360,9 +374,10 @@ def format_debug_table(rows: list[dict]) -> str:
         else:
             kept = f"no ({r['reason']})"
         bar = "1" if r.get("downbeat") else ""
+        sub = (f" | {('+' + str(r['sub'])) if r.get('sub') else '':>3}") if subdivide else ""
         lines.append(
             f"{r['time']:9.3f} | {r['gap']:7.3f} | {r['level_db']:9.2f} | "
-            f"{r['onset']:6.3f} | {r['bass']:6.3f} | {bar:>3} | {kept}"
+            f"{r['onset']:6.3f} | {r['bass']:6.3f} | {bar:>3}{sub} | {kept}"
         )
     return "\n".join(lines)
 
@@ -388,6 +403,7 @@ def analyzer_kwargs(args: argparse.Namespace) -> dict:
         snare_after_min=args.snare_after_min,
         snare_after_max=args.snare_after_max,
         cut_on=args.cut_on,
+        subdivide=args.subdivide,
     )
 
 
@@ -432,6 +448,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
                       tracker=(tracker, tracker_why), analysis_audio=analysis_audio)
         log(format_table(auto))
         args = argparse.Namespace(**{**vars(args), **auto.values()})
+    if args.subdivide > 1 and args.mode != "beats":
+        log(f"Note: --subdivide {args.subdivide} only applies in beats mode; ignored in {args.mode} mode.")
     kwargs = analyzer_kwargs(args)
     if analysis_audio:
         kwargs["analysis_audio"] = analysis_audio

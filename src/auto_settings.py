@@ -152,7 +152,11 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
 
     if tracker is not None and tracker[1] is not None:
         add("beat_tracker", tracker[0], tracker[1])
-    if drops and style != "smooth":
+    sub = int(user_values.get("subdivide") or 1) if "subdivide" in user_set else 1
+    if sub > 1:
+        mode = "beats"
+        mode_why = f"your --subdivide {sub} needs the beat grid"
+    elif drops and style != "smooth":
         mode = "drops"
         mode_why = f"{len(drops)} bass drop(s) detected (first at {drops[0][0]:.1f}s): section-adaptive pacing"
     else:
@@ -168,8 +172,8 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
         _, times = aa._detect_spikes(onset_norm, sr)
         kind = "onset peaks"
     else:
-        times = beat_times
-        kind = "beats"
+        times = aa._subdivide(beat_times, sub)[0] if effective_mode == "beats" else beat_times
+        kind = "beats" if sub == 1 or effective_mode != "beats" else f"1/{sub}-beat points"
     levels = aa._peak_levels_db(y, sr, times) if len(times) else np.zeros(0)
     if levels.size:
         pct = table["level_pct"]
@@ -183,8 +187,10 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
     if effective_mode == "drops":
         add("min_interval", None, "drops mode: section defaults (0.25 s outside, 0.12 s inside drops)")
     else:
-        mi = round(table["interval_beats"] * period, 3)
-        add("min_interval", mi, f"{table['interval_beats']} x beat period {period:.3f}s at {tempo:.1f} BPM")
+        div = sub if effective_mode == "beats" else 1
+        mi = round(table["interval_beats"] * period / div, 3)
+        add("min_interval", mi, f"{table['interval_beats']} x beat period {period:.3f}s at {tempo:.1f} BPM"
+            + (f" / --subdivide {div}" if div > 1 else ""))
 
     if effective_mode == "beats":
         step = table["beat_step"]

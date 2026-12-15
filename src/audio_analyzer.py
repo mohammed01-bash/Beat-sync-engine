@@ -61,6 +61,7 @@ class _Candidate:
     tag: str | None = None  # why a kept candidate was kept by a secondary rule (e.g. "snare")
     cut_time: float = 0.0  # time after beat_offset
     downbeat: bool = False  # lies on (or within DOWNBEAT_TOLERANCE of) a downbeat
+    sub: int = 0  # --subdivide: k for the k-th inserted point after a beat (0 = on the beat)
 
 
 def _onset_envelope(y_percussive: np.ndarray, sr: int) -> np.ndarray:
@@ -289,8 +290,28 @@ def _add_timed_snares(
     return [0.0] + sorted(set(cut_points[1:-1]) | set(added)) + [cut_points[-1]]
 
 
-def _debug_rows(cands: list[_Candidate], cut_points: list[float]) -> list[dict]:
-    """One row per candidate: time, gap to previous cut, level, onset, bass, kept/reason."""
+def _subdivide(times: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Insert ``n - 1`` evenly spaced points between each pair of consecutive times.
+
+    Returns ``(grid, sub)``: the sorted grid and, per point, ``0`` for an
+    original time or ``k`` (``1..n-1``) for the k-th inserted point after it.
+    With ``n == 1`` or fewer than two times the input is returned unchanged.
+    """
+    times = np.asarray(times, dtype=float)
+    if n <= 1 or times.size < 2:
+        return times, np.zeros(times.size, dtype=int)
+    frac = np.arange(n) / n
+    starts, spans = times[:-1], np.diff(times)
+    grid = np.concatenate([(starts[:, None] + spans[:, None] * frac[None, :]).ravel(), times[-1:]])
+    sub = np.concatenate([np.tile(np.arange(n), starts.size), [0]])
+    return grid, sub
+
+
+def _debug_rows(cands: list[_Candidate], cut_points: list[float], subdivide: int = 1) -> list[dict]:
+    """One row per candidate: time, gap to previous cut, level, onset, bass, kept/reason.
+
+    With ``subdivide > 1`` each row also has ``sub`` (0 = tracked beat, k =
+    k-th inserted point after it)."""
     rows = []
     for c in sorted(cands, key=lambda c: (c.cut_time, c.time)):
         t = round(c.cut_time, 6)
@@ -305,6 +326,8 @@ def _debug_rows(cands: list[_Candidate], cut_points: list[float]) -> list[dict]:
             "reason": c.reason or c.tag or "",
             "downbeat": c.downbeat,
         })
+        if subdivide > 1:
+            rows[-1]["sub"] = c.sub
     return rows
 
 
@@ -471,6 +494,7 @@ def analyze_beats(
     analysis_audio: str | None = None,
     beats: dict | None = None,
     cut_on: str = "beats",
+    subdivide: int = 1,
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
 
@@ -553,6 +577,15 @@ def analyze_beats(
             estimated as every 4th beat, phase chosen by the strongest summed
             onset + bass (only with ``debug`` or ``cut_on="downbeats"``;
             otherwise ``downbeats`` is empty).
+        subdivide: ``beats`` mode only, ``>= 1``. Inserts ``subdivide - 1``
+            evenly spaced points between each pair of consecutive grid points
+            (tracked beats, or downbeats with ``cut_on="downbeats"``), for any
+            tracker; ``2`` = 8th notes between quarter-note beats. Nothing is
+            added after the last point or when fewer than two exist. The new
+            points are ordinary candidates: ``beat_step`` counts them, and
+            ``min_level_db``, ``min_energy``, ``min_interval`` and
+            ``beat_offset`` apply to them. ``1`` (default) changes nothing;
+            ignored in ``spikes``/``drops`` modes.
 
     Returns:
         dict with ``bpm`` (float), ``duration`` (float, seconds),
@@ -568,6 +601,9 @@ def analyze_beats(
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
     if beat_step < 1:
         raise ValueError("beat_step must be >= 1")
+    if isinstance(subdivide, bool) or int(subdivide) != subdivide or subdivide < 1:
+        raise ValueError("subdivide must be an integer >= 1")
+    subdivide = int(subdivide)
     if min_interval is not None and min_interval < 0:
         raise ValueError("min_interval must be >= 0")
     if not 0.0 <= min_energy <= 1.0:
@@ -683,7 +719,12 @@ def analyze_beats(
         else:
             gap = 0.0 if min_interval is None else min_interval
             grid = downbeat_times if cut_on == "downbeats" else beat_times
+            grid, sub = _subdivide(grid, subdivide)
             cands = _make_candidates(grid[::beat_step], y, sr, onset_norm, bass_norm, gap=gap)
+            for c, k in zip(cands, sub[::beat_step]):
+                c.sub = int(k)
+            if subdivide > 1:
+                extra["subdivide"] = subdivide
             # Level gate only when passed explicitly; ``None`` keeps every beat.
             _gate(cands, min_energy, 0.0, min_level_db)
 
@@ -705,7 +746,7 @@ def analyze_beats(
         **extra,
     }
     if debug:
-        result["debug"] = _debug_rows(cands, cut_points)
+        result["debug"] = _debug_rows(cands, cut_points, subdivide if mode == "beats" else 1)
     return result
 
 
