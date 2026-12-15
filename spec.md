@@ -70,6 +70,12 @@ Self-hosted, open-source Python engine that detects musical beats in an audio tr
      - Works with `--dry-run`; without `--clips-dir` and `--output` the run stops after analysis (like `--click`); with both it also renders.
    - **Presets:** `--preset FILE.yaml` loads any CLI option from a YAML mapping. Keys are flag names without `--` (`start-bpm`), with or without leading dashes, or dest names (`start_bpm`); values are converted and validated exactly like command-line values (unknown keys, wrong types, invalid choices and out-of-range values are rejected). Preset values become parser defaults, so every flag passed explicitly overrides the preset regardless of position (e.g. `--min-interval 0` always wins). `--preset` cannot be nested inside a preset. Relative paths in a preset are relative to the working directory. `--save-preset FILE.yaml` writes the effective options (preset + flags, in flag order, `null`/unset values omitted) excluding run-specific `audio`, `clips-dir`, `output`, `dry-run`, `click`, `export-markers` and the preset flags; without `--audio` it only saves and exits, otherwise the run continues. `presets/why20sec.yaml`: `mode: beats`, `start-bpm: 175`, `min-level-db: -12.7`, `beat-offset: -0.06`, `seed: 42`.
 
+## Evaluation (`eval/`)
+- `eval/annotations/<song>.txt`: one cut time (seconds) per line, optional label after it; `#` comments; `# key: value` comments with a one-word key are metadata (`status`, `audio` relative to the repo root). Times are sorted on load; non-numeric, NaN or negative times are errors (with the line number).
+- `eval/configs.yaml`: `name: CLI flags` (any `main.py` options; `--audio <song> --dry-run` is appended).
+- `eval/run_eval.py`: for every annotation x config, runs `main.run_analysis` (output silenced) and scores the interior cut times with `mir_eval.onset.f_measure` (window `--window`, default 0.05 s), plus matched count (`mir_eval.util.match_events`) and mean |offset| of matches in ms. Prints a table per song sorted by F, and the mean F per config over songs when there are several. A config that fails (missing optional package, invalid flags, back-end error) is listed as `skipped: <reason>`. `--config NAME=ARGS` adds/replaces configs (`--only-config` ignores the YAML), `--songs` filters, `--write-baseline SONG --from-config NAME [--force]` writes an annotation from a config's cuts with `# status: baseline, needs manual review`. A note is printed for baseline annotations (scores measure agreement with a machine-made reference).
+- `eval/annotations/Why20sec.txt`: baseline from `preset-why20sec` (`presets/why20sec.yaml`, 50 cuts), needs manual review.
+
 ## Milestone Status
 - [x] System dependencies & `.venv` environment setup
 - [x] Stage 1 implementation (`audio_analyzer.py`, `video_builder.py`, `main.py`)
@@ -97,4 +103,5 @@ Self-hosted, open-source Python engine that detects musical beats in an audio tr
 - [x] AI 3: `--sections` (allin1 when installed, librosa novelty/energy fallback), section markers in CSV/EDL/FCPXML/JSON (CLI + `src/sections.py`)
 - [x] AI 4: `--avoid-vocals [shift|strict]` with `--vocal-shift-max` (energy-based singing activity on the vocals stem, cuts moved to word gaps) (CLI + `src/vocal_cuts.py`)
 - [x] AI 5: `--auto` / `--style` (best installed tracker, half/double tempo check, song-relative level gate, beat-period spacing, explanation table; explicit flags and presets win) (CLI + `src/auto_settings.py`)
+- [x] AI 6: `eval/` annotation format, `eval/run_eval.py` (mir_eval F-measure, +/-50 ms, comparison table, baseline writer), `eval/configs.yaml`, baseline `Why20sec` annotation
 - [x] `pytest` suite (`tests/`) covering audio analysis, segment planning and CLI flags

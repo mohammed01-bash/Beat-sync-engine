@@ -1,0 +1,55 @@
+# status: baseline, needs manual review
+# audio: input/Why20sec.mp3
+# source: config 'preset-why20sec' (--preset presets/why20sec.yaml), 50 cuts
+# Edit by hand: one cut time in seconds per line, optional label after it.
+# When reviewed, change the status line to: status: reviewed
+0.033
+0.718
+1.066
+1.414
+1.740
+2.088
+2.436
+2.784
+3.458
+4.154
+4.503
+4.839
+5.176
+5.524
+6.209
+6.906
+7.254
+7.579
+7.916
+8.264
+8.949
+9.588
+9.936
+10.319
+10.668
+11.004
+11.689
+12.386
+12.723
+13.059
+13.408
+13.756
+14.429
+15.126
+15.463
+15.799
+16.148
+16.496
+17.181
+17.518
+17.854
+18.191
+18.551
+18.887
+19.236
+20.048
+20.432
+20.780
+21.117
+21.442

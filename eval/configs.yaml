@@ -1,0 +1,12 @@
+# name: CLI flags (any main.py options; --audio and --dry-run are added per song).
+# Configs whose optional AI packages are missing are reported as skipped.
+preset-why20sec: --preset presets/why20sec.yaml
+librosa-beats: ""
+librosa-spikes: --mode spikes
+madmom-beats: --beat-tracker madmom
+beatthis-beats: --beat-tracker beatthis
+madmom-preset-gates: --preset presets/why20sec.yaml --beat-tracker madmom
+drums-spikes: --mode spikes --analyze-on drums --min-level-db -10 --min-interval 0.15
+auto-medium: --auto
+auto-fast: --auto --style fast
+auto-smooth: --auto --style smooth
