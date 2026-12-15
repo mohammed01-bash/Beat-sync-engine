@@ -106,4 +106,5 @@ Self-hosted, open-source Python engine that detects musical beats in an audio tr
 - [x] AI 5: `--auto` / `--style` (best installed tracker, half/double tempo check, song-relative level gate, beat-period spacing, explanation table; explicit flags and presets win) (CLI + `src/auto_settings.py`)
 - [x] AI 6: `eval/` annotation format, `eval/run_eval.py` (mir_eval F-measure, +/-50 ms, comparison table, baseline writer), `eval/configs.yaml`, baseline `Why20sec` annotation
 - [x] `--subdivide N` beat subdivision for every tracker (`beats` mode; gates, spacing, `--beat-step`, `--beat-offset` apply; debug `Sub` column; presets; `--auto` aware) (CLI + `analyze_beats(subdivide=)`)
+- [x] Cut-timing verification: `video_builder.cut_frames` (absolute `round(t * fps)`, segment = next cut frame - cut frame, no drift), `tools/check_cut_timing.py` (intended Kept rows vs cuts found frame by frame in the MP4, error in ms/frames, drift), render tests over 100+ cuts at 25/30/50 fps with video and audio starting at PTS 0
 - [x] `pytest` suite (`tests/`) covering audio analysis, segment planning and CLI flags

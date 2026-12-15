@@ -197,6 +197,16 @@ def ensure_proxy(
 _EPS = 1e-6
 
 
+def cut_frames(cut_points: list[float], fps: int) -> list[int]:
+    """Absolute frame index of every cut: ``round(t * fps)``.
+
+    Each segment's length is ``next_cut_frame - cut_frame``, so every cut is
+    within half a frame of its time and rounding never accumulates (no drift
+    however many cuts). ``marker_export`` uses the same quantization.
+    """
+    return [round(t * fps) for t in cut_points]
+
+
 @dataclass(frozen=True)
 class SegmentPlan:
     """One rendered segment: which clip, where in it to start, and for how long."""
@@ -388,7 +398,7 @@ def build_video(
     durations = {clip: probe_duration(sources[clip]) for clip in clips}
     rng = random.Random(seed)
 
-    frame_marks = [round(t * fps) for t in cut_points]
+    frame_marks = cut_frames(cut_points, fps)
     plans = plan_segments(
         frame_marks, clips, durations, fps,
         shuffle=shuffle or seed is not None, rng=rng,
