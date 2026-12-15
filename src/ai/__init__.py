@@ -20,7 +20,7 @@ def require(module: str, feature: str, package: str | None = None) -> ModuleType
     """Import ``module`` or raise ``MissingDependencyError`` naming ``feature`` and the install hint."""
     try:
         return importlib.import_module(module)
-    except ImportError as exc:
+    except Exception as exc:  # ImportError, or a broken install crashing at import time
         name = package or module.split(".")[0]
         raise MissingDependencyError(
             f"{feature} needs the optional package '{name}' ({exc}); {INSTALL_HINT}"
@@ -32,5 +32,5 @@ def available(module: str) -> bool:
     try:
         importlib.import_module(module)
         return True
-    except ImportError:
+    except Exception:  # missing, or installed but broken (e.g. a missing compiled extension)
         return False

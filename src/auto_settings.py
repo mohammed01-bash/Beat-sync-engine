@@ -1,0 +1,187 @@
+"""--auto: pick analysis settings from the song itself (tempo, mode, gates, spacing, density)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import librosa
+import numpy as np
+
+from src import audio_analyzer as aa
+from src.ai import available
+
+STYLES = ("fast", "medium", "smooth")
+# Per style: preferred mode when the song has no drop, level-gate percentile of the
+# song's own candidate levels, min-interval in beat periods, beat step (beats mode).
+STYLE_TABLE = {
+    "fast": {"mode": "spikes", "level_pct": 30.0, "interval_beats": 0.45, "beat_step": 1},
+    "medium": {"mode": "beats", "level_pct": 40.0, "interval_beats": 0.9, "beat_step": 1},
+    "smooth": {"mode": "beats", "level_pct": 50.0, "interval_beats": 1.9, "beat_step": 2},
+}
+TEMPO_RANGE = (60.0, 200.0)  # candidate tempos outside this are never chosen
+OFFBEAT_RATIO = 0.6  # off-beats this strong (vs on-beats) mean the faster tempo is real
+
+
+@dataclass
+class AutoChoice:
+    dest: str
+    value: object
+    why: str
+    user_value: object = None
+    overridden: bool = False
+
+
+@dataclass
+class AutoResult:
+    style: str
+    tempo: float
+    choices: list[AutoChoice] = field(default_factory=list)
+
+    def values(self) -> dict:
+        """Auto-chosen values only (options the user set are left out)."""
+        return {c.dest: c.value for c in self.choices if not c.overridden}
+
+
+TRACKER_PREFERENCE = (("madmom", "madmom.features.downbeats"), ("beatthis", "beat_this.inference"))
+
+
+def best_tracker() -> tuple[str, str]:
+    """``(tracker, why)``: the best installed beat tracker (madmom > beatthis > librosa).
+
+    librosa's tracker can lock onto a 3:2 tempo (e.g. 117 for a 176 BPM
+    song), which no half/double check can repair, so --auto prefers a
+    neural tracker when one is installed. madmom is preferred because it is
+    much faster on CPU than Beat This!.
+    """
+    for name, module in TRACKER_PREFERENCE:
+        if available(module):
+            return name, f"best installed tracker ({name}; preference madmom > beatthis > librosa)"
+    return "librosa", ("no neural tracker installed (requirements-ai.txt); librosa may lock onto "
+                       "a 3:2 tempo, check the result")
+
+
+def half_double_check(beat_times: np.ndarray, onset_norm: np.ndarray, sr: int, bpm: float) -> tuple[float, float, str]:
+    """``(tempo, offbeat_ratio, reason)``: is the tracked tempo the pulse, or its double?
+
+    The weaker of the two alternating beat phases is compared with the
+    stronger one: if alternate beats carry at least ``OFFBEAT_RATIO`` of the
+    onset strength, every beat is a real hit and the tracked tempo stands;
+    otherwise the pulse is the half tempo (one phase dominates). A tempo
+    below ``TEMPO_RANGE[0] * 1.5`` is checked for doubling the same way, with
+    the half-beats as the off-beats.
+    """
+    if beat_times.size < 4 or bpm <= 0:
+        return bpm, 1.0, "too few beats to check half/double tempo"
+    if bpm < 90.0:  # slow: are the midpoints between beats strong (double tempo)?
+        mids = 0.5 * (beat_times[:-1] + beat_times[1:])
+        on = float(np.mean(aa._frame_values(onset_norm, beat_times, sr)))
+        off = float(np.mean(aa._frame_values(onset_norm, mids, sr)))
+        ratio = off / on if on > 0 else 0.0
+        if ratio >= OFFBEAT_RATIO and bpm * 2 <= TEMPO_RANGE[1]:
+            return bpm * 2, ratio, f"half-beats carry {ratio:.2f} of beat strength: doubled to {bpm * 2:.1f}"
+        return bpm, ratio, f"half-beats carry only {ratio:.2f} of beat strength: kept {bpm:.1f}"
+    strengths = aa._frame_values(onset_norm, beat_times, sr)
+    even, odd = float(np.mean(strengths[0::2])), float(np.mean(strengths[1::2]))
+    ratio = min(even, odd) / max(even, odd) if max(even, odd) > 0 else 1.0
+    if ratio < OFFBEAT_RATIO:
+        if bpm / 2 >= TEMPO_RANGE[0]:
+            return bpm / 2, ratio, (f"alternate beats carry only {ratio:.2f} of the strength: "
+                                    f"half-time pulse {bpm / 2:.1f}")
+        return bpm, ratio, (f"alternate beats carry {ratio:.2f} of the strength, but half "
+                            f"({bpm / 2:.1f}) is below {TEMPO_RANGE[0]:.0f}: kept {bpm:.1f}")
+    return bpm, ratio, f"alternate beats carry {ratio:.2f} of the strength: every beat is a hit, kept {bpm:.1f}"
+
+
+def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = frozenset(),
+           user_values: dict | None = None, beats: dict | None = None,
+           tracker: tuple[str, str | None] | None = None) -> AutoResult:
+    """Analyze ``audio_path`` and choose settings for ``style``.
+
+    ``user_set`` holds dest names set explicitly (command line or preset):
+    their rows are reported with the user's value and never changed. With
+    external ``beats`` (neural tracker), their tempo and beat times are used.
+    ``tracker`` = ``(name, why)`` adds a ``beat_tracker`` row (``why`` ``None``:
+    no row, the tracker was chosen by the user).
+    """
+    if style not in STYLES:
+        raise ValueError(f"style must be one of {STYLES}, got {style!r}")
+    user_values = user_values or {}
+    table = STYLE_TABLE[style]
+    y, sr = librosa.load(audio_path, sr=None, mono=True)
+    duration = float(librosa.get_duration(y=y, sr=sr))
+    if duration <= 0:
+        raise ValueError(f"Audio file has no content: {audio_path}")
+    onset_env = aa._onset_envelope(librosa.effects.percussive(y), sr)
+    onset_norm = aa._global_normalize(onset_env)
+    if beats is not None and beats.get("beats"):
+        beat_times = np.asarray(beats["beats"], dtype=float)
+        bpm = float(beats.get("bpm") or aa._bpm_from_beats(beat_times))
+        source = beats.get("tracker", "external")
+    else:
+        bpm, beat_times = aa._track_beats(onset_env, sr, None)
+        source = "librosa"
+    tempo, ratio, tempo_why = half_double_check(beat_times, onset_norm, sr, bpm)
+    period = 60.0 / tempo if tempo > 0 else 0.5
+
+    bass = aa._bass_band(y, sr)
+    drops = aa._detect_drop_sections(aa._smooth(bass, sr), sr, duration)
+    result = AutoResult(style=style, tempo=round(tempo, 2))
+
+    def add(dest, value, why):
+        if dest in user_set:
+            result.choices.append(AutoChoice(dest, user_values.get(dest), why, user_values.get(dest), True))
+        else:
+            result.choices.append(AutoChoice(dest, value, why))
+
+    if tracker is not None and tracker[1] is not None:
+        add("beat_tracker", tracker[0], tracker[1])
+    if drops and style != "smooth":
+        mode = "drops"
+        mode_why = f"{len(drops)} bass drop(s) detected (first at {drops[0][0]:.1f}s): section-adaptive pacing"
+    else:
+        mode = table["mode"]
+        mode_why = ("no bass drop; " if not drops else "smooth style ignores drops; ") + \
+            {"spikes": "fast style cuts on transients", "beats": f"{style} style cuts on the beat grid"}[mode]
+    add("mode", mode, mode_why)
+    effective_mode = user_values.get("mode", mode) if "mode" in user_set else mode
+
+    add("start_bpm", round(tempo, 1), f"tracked {bpm:.1f} BPM ({source}); {tempo_why}")
+
+    if effective_mode == "spikes":
+        _, times = aa._detect_spikes(onset_norm, sr)
+        kind = "onset peaks"
+    else:
+        times = beat_times
+        kind = "beats"
+    levels = aa._peak_levels_db(y, sr, times) if len(times) else np.zeros(0)
+    if levels.size:
+        pct = table["level_pct"]
+        gate = round(float(np.percentile(levels, pct)), 1)
+        add("min_level_db", gate,
+            f"{pct:.0f}th percentile of {levels.size} {kind} levels "
+            f"(median {np.median(levels):.1f} dBFS, max {levels.max():.1f})")
+    else:
+        add("min_level_db", None, f"no {kind} found: level gate left off")
+
+    if effective_mode == "drops":
+        add("min_interval", None, "drops mode: section defaults (0.25 s outside, 0.12 s inside drops)")
+    else:
+        mi = round(table["interval_beats"] * period, 3)
+        add("min_interval", mi, f"{table['interval_beats']} x beat period {period:.3f}s at {tempo:.1f} BPM")
+
+    if effective_mode == "beats":
+        step = table["beat_step"]
+        add("beat_step", step, "cut every beat" if step == 1 else f"cut every {step} beats ({style} style)")
+    return result
+
+
+def format_table(result: AutoResult) -> str:
+    """``Setting | Value | Why`` table; user-set rows say so."""
+    rows = [(c.dest.replace("_", "-"), "unset" if c.value is None else str(c.value),
+             ("set by you (auto: " + c.why + ")") if c.overridden else c.why) for c in result.choices]
+    w1 = max([len("Setting")] + [len(r[0]) for r in rows])
+    w2 = max([len("Value")] + [len(r[1]) for r in rows])
+    header = f"{'Setting':<{w1}} | {'Value':<{w2}} | Why"
+    lines = [f"Auto settings (style: {result.style}, tempo {result.tempo:.1f} BPM)", header, "-" * len(header)]
+    lines += [f"{a:<{w1}} | {b:<{w2}} | {c}" for a, b, c in rows]
+    return "\n".join(lines)

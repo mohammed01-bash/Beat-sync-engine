@@ -149,3 +149,12 @@ def test_silent_stem_yields_no_cuts(tmp_path):
     sf.write(str(tmp_path / "vocals.wav"), np.zeros(2 * SR, dtype=np.float32), SR)
     r = analyze_beats(str(tmp_path / "mix.wav"), mode="spikes", analysis_audio=str(tmp_path / "vocals.wav"))
     assert r["cut_points"] == [0.0, pytest.approx(2.0, abs=0.01)]
+
+
+def test_broken_install_counts_as_missing(monkeypatch, tmp_path):
+    bad = tmp_path / "broken_pkg_for_test.py"
+    bad.write_text("raise OSError('libfoo.so: cannot open shared object file')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert not available("broken_pkg_for_test")
+    with pytest.raises(MissingDependencyError, match="libfoo"):
+        require("broken_pkg_for_test", "--sections allin1", "allin1")

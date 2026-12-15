@@ -124,7 +124,7 @@ def test_saved_preset_round_trips(tmp_path, monkeypatch):
     original = parse_args(BASE + ["--preset", str(src), "--fps", "24"])
     reloaded = parse_args(BASE + ["--preset", str(out)])
     for dest in vars(original):
-        if dest not in ("preset", "save_preset"):
+        if dest not in ("preset", "save_preset", "user_set"):  # user_set: which options were chosen, differs by design
             assert getattr(original, dest) == getattr(reloaded, dest), dest
 
 

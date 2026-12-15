@@ -31,6 +31,7 @@ from src.video_builder import (
 
 # Options never read from or written to a preset (the preset machinery itself).
 PRESET_META_KEYS = ("help", "preset", "save_preset")
+AUTO_DESTS = ("mode", "start_bpm", "min_level_db", "min_interval", "beat_step")
 # Per-run inputs/outputs: a preset may set them, but --save-preset leaves them out
 # so a saved preset holds only tuning options and can be reused across songs.
 PRESET_RUN_KEYS = ("audio", "clips_dir", "output", "dry_run", "click", "export_markers")
@@ -172,6 +173,15 @@ def build_parser() -> argparse.ArgumentParser:
                          "(default: off; bare --avoid-vocals = shift).")
     ai.add_argument("--vocal-shift-max", type=float, default=0.08,
                     help="--avoid-vocals: farthest a cut may move, seconds (default: 0.08).")
+    parser.add_argument("--auto", action=argparse.BooleanOptionalAction, default=False,
+                        help="Analyze the song and choose --mode, --start-bpm (with a half/double "
+                             "tempo check), --min-level-db (a percentile of the song's own hit "
+                             "levels), --min-interval (from the beat period) and --beat-step for "
+                             "--style; prints a table of the values and why. Options you pass, "
+                             "or that a preset sets, are never changed.")
+    parser.add_argument("--style", choices=["fast", "medium", "smooth"], default="medium",
+                        help="--auto cut density: fast (spikes, dense), medium (every beat), "
+                             "smooth (every 2nd beat, longer shots) (default: medium).")
     ai.add_argument("--cut-on", choices=["beats", "downbeats"], default="beats",
                     help="beats mode: cut on every beat (default) or on downbeats only "
                          "(--beat-step then counts bars).")
@@ -259,6 +269,16 @@ def save_preset(path: str, args: argparse.Namespace, parser: argparse.ArgumentPa
     target.write_text(yaml.safe_dump(preset_values(args, parser), sort_keys=False), encoding="utf-8")
 
 
+def explicit_dests(argv: list[str]) -> set[str]:
+    """Dest names of options given on the command line (defaults suppressed)."""
+    probe = build_parser()
+    for action in probe._actions:
+        action.default = argparse.SUPPRESS
+        action.required = False
+    ns, _ = probe.parse_known_args(argv)
+    return set(vars(ns))
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if argv is None:
         argv = sys.argv[1:]
@@ -266,10 +286,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     pre = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     pre.add_argument("--preset")
     known, _ = pre.parse_known_args(argv)
+    preset = {}
     if known.preset:
         # Preset values become parser defaults, so any flag given explicitly wins.
-        parser.set_defaults(**load_preset(known.preset, parser))
+        preset = load_preset(known.preset, parser)
+        parser.set_defaults(**preset)
     args = parser.parse_args(argv)
+    # Options the user chose (command line or preset): --auto never changes them.
+    args.user_set = frozenset(explicit_dests(argv)) | frozenset(preset)
 
     if not args.audio:
         if args.save_preset:
@@ -387,12 +411,27 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
     analysis_audio = stems[args.analyze_on] if stems and args.analyze_on != "mix" else None
 
     beats = None
-    if args.beat_tracker != "librosa":
+    tracker, tracker_why = args.beat_tracker, None
+    if args.auto and "beat_tracker" not in getattr(args, "user_set", frozenset()):
+        from src.auto_settings import best_tracker
+
+        tracker, tracker_why = best_tracker()
+    if tracker != "librosa":
         from src.ai import beat_tracking
 
         # Neural trackers listen to the mix (or the chosen stem, like the analyzer).
-        beats = beat_tracking.track(analysis_audio or args.audio, args.beat_tracker)
+        beats = beat_tracking.track(analysis_audio or args.audio, tracker)
 
+    auto = None
+    if args.auto:
+        from src.auto_settings import choose, format_table
+
+        user_set = getattr(args, "user_set", frozenset())
+        auto = choose(args.audio, args.style, user_set=user_set,
+                      user_values={d: getattr(args, d) for d in user_set if hasattr(args, d)}, beats=beats,
+                      tracker=(tracker, tracker_why))
+        log(format_table(auto))
+        args = argparse.Namespace(**{**vars(args), **auto.values()})
     kwargs = analyzer_kwargs(args)
     if analysis_audio:
         kwargs["analysis_audio"] = analysis_audio
@@ -401,6 +440,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
     analysis = analyze_beats(args.audio, **kwargs)
     if stems:
         analysis["stems"] = stems
+    if auto is not None:
+        analysis["auto"] = auto
     if args.avoid_vocals != "off":
         from src.vocal_cuts import apply_to_analysis
 
