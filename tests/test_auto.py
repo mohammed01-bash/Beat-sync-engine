@@ -198,3 +198,21 @@ def test_cli_style_validation():
     with pytest.raises(SystemExit):
         cli.parse_args(["--audio", "a", "--dry-run", "--style", "turbo"])
     assert cli.parse_args(["--audio", "a", "--dry-run"]).style == "medium"
+
+
+def test_user_start_bpm_drives_derived_spacing(tmp_path, monkeypatch):
+    path, _ = _accent_track(tmp_path / "a.wav", bpm=120.0, seconds=10.0)
+    seeds = []
+    real = auto.aa._track_beats
+
+    def spy(env, sr, start_bpm):
+        seeds.append(start_bpm)
+        return real(env, sr, start_bpm)
+
+    monkeypatch.setattr(auto.aa, "_track_beats", spy)
+    r = auto.choose(path, "medium", user_set={"start_bpm"}, user_values={"start_bpm": 120.0})
+    rows = {c.dest: c for c in r.choices}
+    assert seeds == [120.0] and rows["start_bpm"].overridden and rows["start_bpm"].value == 120.0
+    assert "no half/double check" in rows["start_bpm"].why
+    assert rows["min_interval"].value == pytest.approx(0.9 * 60.0 / r.tempo, abs=0.002)
+    assert r.tempo == pytest.approx(120.0, rel=0.05)

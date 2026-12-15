@@ -98,7 +98,9 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
     """Analyze ``audio_path`` and choose settings for ``style``.
 
     ``user_set`` holds dest names set explicitly (command line or preset):
-    their rows are reported with the user's value and never changed. With
+    their rows are reported with the user's value and never changed; a
+    user ``start_bpm`` seeds librosa's tracker and skips the half/double
+    check, so derived spacing follows the user's tempo. With
     external ``beats`` (neural tracker), their tempo and beat times are used.
     ``tracker`` = ``(name, why)`` adds a ``beat_tracker`` row (``why`` ``None``:
     no row, the tracker was chosen by the user).
@@ -113,14 +115,19 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
         raise ValueError(f"Audio file has no content: {audio_path}")
     onset_env = aa._onset_envelope(librosa.effects.percussive(y), sr)
     onset_norm = aa._global_normalize(onset_env)
+    user_bpm = user_values.get("start_bpm") if "start_bpm" in user_set else None
     if beats is not None and beats.get("beats"):
         beat_times = np.asarray(beats["beats"], dtype=float)
         bpm = float(beats.get("bpm") or aa._bpm_from_beats(beat_times))
         source = beats.get("tracker", "external")
     else:
-        bpm, beat_times = aa._track_beats(onset_env, sr, None)
-        source = "librosa"
-    tempo, ratio, tempo_why = half_double_check(beat_times, onset_norm, sr, bpm)
+        # A tempo the user gave seeds the tracker, exactly as the analysis will.
+        bpm, beat_times = aa._track_beats(onset_env, sr, user_bpm)
+        source = "librosa" if user_bpm is None else f"librosa seeded with your {user_bpm:g}"
+    if user_bpm is not None:
+        tempo, tempo_why = bpm, "your --start-bpm is trusted: no half/double check"
+    else:
+        tempo, _, tempo_why = half_double_check(beat_times, onset_norm, sr, bpm)
     period = 60.0 / tempo if tempo > 0 else 0.5
 
     bass = aa._bass_band(y, sr)
