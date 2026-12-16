@@ -577,6 +577,23 @@ def _snap_to_assigned(cands: list[_Candidate], duration: float, beat_offset: flo
     return [0.0] + [round(c.cut_time, 6) for c in kept] + [round(duration, 6)]
 
 
+def _coarsen_subdivide(grid: np.ndarray, n: int, min_step: float) -> int:
+    """Largest divisor of ``n`` whose step (median grid spacing / divisor) is ``>= min_step`` seconds.
+
+    ``--min-grid-step``: e.g. ``--subdivide 4`` on a half-time beat (88 BPM,
+    16ths 0.17 s apart) becomes 2 with ``min_step`` 0.2, while the same flag
+    leaves 68 BPM (16ths 0.22 s) at 4. Fewer than two grid points or
+    ``min_step <= 0``: ``n`` unchanged; returns at least 1.
+    """
+    if min_step <= 0 or n <= 1 or grid.size < 2:
+        return n
+    period = float(np.median(np.diff(grid)))
+    for d in sorted((d for d in range(1, n + 1) if n % d == 0), reverse=True):
+        if period / d >= min_step - 1e-9:
+            return d
+    return 1
+
+
 def _subdivide(times: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
     """Insert ``n - 1`` evenly spaced points between each pair of consecutive times.
 
@@ -809,6 +826,7 @@ def analyze_beats(
     hit_types: list[str] | None = None,
     hit_percentiles: dict | None = None,
     hit_window_ms: float = DEFAULT_HIT_WINDOW_MS,
+    min_grid_step: float = 0.0,
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
 
@@ -951,6 +969,11 @@ def analyze_beats(
             ``None`` (default) changes nothing.
         hit_percentiles: ``{type: 0-100}`` (default ``0`` each).
         hit_window_ms: ``> 0`` (default ``40``).
+        min_grid_step: ``beats`` mode, seconds ``>= 0``. When the subdivided
+            grid would be finer than this, ``subdivide`` drops to its largest
+            divisor that is not (``_coarsen_subdivide``); the result gains
+            ``grid_step`` (``requested``, ``used``, ``step`` seconds). ``0``
+            (default) changes nothing.
 
     Returns:
         dict with ``bpm`` (float), ``duration`` (float, seconds),
@@ -1013,6 +1036,8 @@ def analyze_beats(
         bad = [k for k in hit_types if k not in TYPES]
         if bad or not hit_types:
             raise ValueError(f"hit_types must be a non-empty list of {TYPES}, got {hit_types!r}")
+    if not (np.isfinite(min_grid_step) and min_grid_step >= 0):
+        raise ValueError("min_grid_step must be a number of seconds >= 0")
     if not (np.isfinite(hit_window_ms) and hit_window_ms > 0):
         raise ValueError("hit_window_ms must be > 0")
     if density is not None:
@@ -1122,6 +1147,12 @@ def analyze_beats(
             grid = downbeat_times if cut_on == "downbeats" else beat_times
             if density is not None:
                 subdivide = max(subdivide, 2)
+            if min_grid_step > 0:
+                requested = subdivide
+                subdivide = _coarsen_subdivide(grid, subdivide, min_grid_step)
+                period = float(np.median(np.diff(grid))) if grid.size > 1 else 0.0
+                extra["grid_step"] = {"requested": requested, "used": subdivide, "min_step": min_grid_step,
+                                      "step": round(period / subdivide, 4)}
             grid, sub = _subdivide(grid, subdivide)
             cands = _make_candidates(grid[::beat_step], *_meas(y, onset_norm, y_gate, onset_gate), sr,
                                      bass_norm, gap=gap)

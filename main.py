@@ -166,6 +166,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="--hits: drop weak hits, below this percentile (0-100) of their type's "
                              "band level in the song; one number for every type or per type, e.g. "
                              "kick=30,snare=10 (default: 0, keep all).")
+    parser.add_argument("--min-grid-step", type=float, default=0.0, metavar="SECONDS",
+                        help="beats mode: when --subdivide would put grid points closer than this, "
+                             "use its largest divisor that does not (e.g. 4 -> 2 on a half-time "
+                             "88 BPM grid with 0.2, while 68 BPM 16ths at 0.22 s stay). --debug "
+                             "prints the grid used (default: 0, off).")
     parser.add_argument("--drum-classifier", choices=["bands"], default="bands",
                         help="--hits classifier: bands (default) = per-song relative band energy "
                              "(kick 30-150 Hz, snare/clap 150 Hz-2 kHz plus a 2-6 kHz noise burst, "
@@ -392,6 +397,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.hit_percentiles = parse_strength_percentiles(args.hit_strength_percentile)
     except ValueError as exc:
         parser.error(f"--hits: {exc}" if "--hit-strength" not in str(exc) else str(exc))
+    if not (math.isfinite(args.min_grid_step) and args.min_grid_step >= 0):
+        parser.error("--min-grid-step must be a number of seconds >= 0")
     if not (math.isfinite(args.snap_to_onset) and args.snap_to_onset >= 0):
         parser.error("--snap-to-onset must be a number of milliseconds >= 0")
     if args.min_interval is not None and args.min_interval < 0:
@@ -508,6 +515,7 @@ def analyzer_kwargs(args: argparse.Namespace) -> dict:
         gate_main_percentile=args.gate_main_percentile,
         lead_frames=args.lead_frames,
         fps=args.fps,
+        **({"min_grid_step": args.min_grid_step} if args.min_grid_step > 0 else {}),
     )
 
 
@@ -629,6 +637,11 @@ def adaptive_summary(analysis: dict) -> list[str]:
         from src.adaptive import format_section_table
 
         lines.append(format_section_table(analysis["density"], analysis.get("density_method", "")))
+    gs = analysis.get("grid_step")
+    if gs:
+        change = (f"--subdivide {gs['requested']} -> {gs['used']}" if gs["used"] != gs["requested"]
+                  else f"--subdivide {gs['used']} kept")
+        lines.append(f"Grid: {change} (step {gs['step']:.3f} s, --min-grid-step {gs['min_step']:g} s)")
     hits = analysis.get("hits")
     if hits:
         from src.drum_hits import LETTER
