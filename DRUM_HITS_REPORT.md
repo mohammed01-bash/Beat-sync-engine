@@ -44,6 +44,23 @@ Onsets per type in each song's drums stem (a K+S onset counts once for kick and 
 
 `--debug` adds a `Hit` column, showing the types near every candidate (`K`, `S`, `H`, `K+S`, ...), and a summary line like `Hits (bands, drums stem): onsets K 96, S 41, H 58, untyped 90; chosen K+S within +/-40 ms: 105 hits; cuts K 30, S 2`.
 
+## Fix: competing hits, downbeats, consistent Hit column
+
+The first version matched hits per grid point independently, which caused three problems:
+
+- **Hit column disagreed with the filter.** The column listed every onset in the window, but the filter only counted hits above `--hit-strength-percentile`. With `kick=15,snare=15` on Why20sec, the downbeats at 2.840, 5.580 and 11.060 and the beats at 0.760, 11.740 and 13.120 showed a K but were dropped as `no hit`. Their kicks measure −9.7 to −12 dB on the kick band against a P15 threshold of −9.65 dB. They are crash-heavy K+H hits with a softer low end, so the broadband Onset column calls them strong.
+- **Hits were shared.** Two grid points could share one hit, and the loser became a cut on its grid time with no hit of its own.
+- **0.080 was dropped.** That downbeat fell within `--min-interval` (0.153 s under `--auto --subdivide 4`) of the song start.
+
+**The new rules:**
+
+- **Percentile scope:** the percentile thins out inserted sub points only. Beats and downbeats take any chosen-type hit.
+- **One hit, one cut:** each hit goes to one point. Priority is downbeat, then beat, then sub point, then the closest. Losers are dropped as `hit taken`.
+- **Spacing:** keeps the stronger hit, and never drops a downbeat for the gap to the start or end of the song.
+- **Hit column:** uses the same decision as the filter. A lower-case letter (`k`) means that type is present but below the percentile, and the row is dropped as `weak hit`.
+
+**Effect on the recorded baselines:** none. All seven are byte-identical: the four runs without `--hits`, thug and daynight with `--auto --hits kick,snare --subdivide 4`, and `presets/daynight_perfect.yaml`. Why20sec with `--auto --hits kick,snare --subdivide 4 --hit-strength-percentile kick=15,snare=15` gives 56 cuts, and all seven of the disputed rows are kept.
+
 ## Evaluation
 
 Precision and recall compare selections: kept cuts at their grid times against the perfect preset's cuts with its −50 ms offset removed, matched one to one within ±30 ms. The perfect preset has 47 cuts.

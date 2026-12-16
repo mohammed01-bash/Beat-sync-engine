@@ -193,11 +193,15 @@ def test_hit_window_and_strength_percentile(tmp_path):
     narrow = analyze_beats(_song(tmp_path), beats=_beats(GRID), drum_hits=FAKE, hit_types=["kick"],
                            hit_window_ms=25)
     assert _interior(narrow) == [0.52, 1.49]  # 2.03 and 3.47 are 30 ms off
-    weak = _hits(FAKE["times"], FAKE["types"])
-    weak["type_strength"]["kick"] = np.array([0.0, -9, -1.0, -20.0, -9, -2.0, -3.0])
-    r = analyze_beats(_song(tmp_path), beats=_beats(GRID), drum_hits=weak, hit_types=["kick"],
-                      hit_percentiles={"kick": 50})
-    assert _interior(r) == [0.52, 1.49, 3.47]  # the weakest kicks (2.03, 4.2) no longer count
+    # the percentile thins sub points only: beats keep any chosen-type hit
+    weak = _hits([0.52, 0.76, 1.01, 1.26], [{"kick"}] * 4)
+    weak["type_strength"]["kick"] = np.array([-20.0, -20.0, -1.0, -1.0])
+    r = analyze_beats(_song(tmp_path), beats=_beats([0.5, 1.0, 1.5]), subdivide=2, drum_hits=weak,
+                      hit_types=["kick"], hit_percentiles={"kick": 50}, debug=True)
+    assert _interior(r) == [0.52, 1.01, 1.26]  # weak kick on the beat 0.5 kept, on the sub point 0.75 not
+    rows = {x["time"]: x for x in r["debug"]}
+    assert rows[0.75]["hit"] == "k" and rows[0.75]["reason"] == "weak hit"
+    assert rows[0.52]["hit"] == "K" and rows[0.52]["kept"]
 
 
 def test_offset_and_lead_apply_after_the_hit_snap(tmp_path):
@@ -224,10 +228,71 @@ def test_no_onsets_drops_everything(tmp_path):
     assert _interior(r) == [] and r["cut_hits"] == [] and r["hits"]["onsets"]["kick"] == 0
 
 
-def test_competing_cuts_keep_order(tmp_path):
-    hits = _hits([1.02], [{"kick"}])
-    r = analyze_beats(_song(tmp_path), beats=_beats([1.0, 1.04, 2.0]), drum_hits=hits, hit_types=["kick"])
-    assert _interior(r) == [1.02, 1.04]  # both near the hit; the second stays on its grid time
+def test_one_hit_gives_one_cut_to_the_closest_point(tmp_path):
+    hits = _hits([1.03], [{"kick"}])
+    r = analyze_beats(_song(tmp_path), beats=_beats([1.0, 1.04, 2.0]), drum_hits=hits, hit_types=["kick"],
+                      debug=True)
+    assert _interior(r) == [1.03]  # 1.04 is closer; 1.0 has no other hit
+    rows = {x["time"]: x for x in r["debug"] if not x["kept"]}
+    assert rows[1.0]["reason"] == "hit taken" and rows[1.0]["hit"] == "K"
+
+
+def test_competing_hit_goes_to_the_beat_over_a_closer_sub_point(tmp_path):
+    hits = _hits([1.23], [{"kick"}])
+    r = analyze_beats(_song(tmp_path), beats=_beats([1.0, 1.5, 2.0]), subdivide=8, drum_hits=hits,
+                      hit_types=["kick"], debug=True)  # sub points every 62.5 ms: 1.1875 and 1.25 both reach 1.23
+    assert _interior(r) == [1.23]
+    hits = _hits([1.47], [{"kick"}])
+    r = analyze_beats(_song(tmp_path), beats=_beats([1.0, 1.5, 2.0]), subdivide=8, drum_hits=hits,
+                      hit_types=["kick"], debug=True)
+    by_time = {x["time"]: x for x in r["debug"]}
+    assert _interior(r) == [1.47] and by_time[1.47]["sub"] == 0  # the beat 1.5 wins over the sub point 1.4375
+    assert by_time[1.4375]["reason"] == "hit taken"
+
+
+def test_downbeat_wins_a_competing_hit_and_ignores_the_percentile(tmp_path):
+    hits = _hits([0.985, 2.0], [{"kick"}, {"kick"}])
+    hits["type_strength"]["kick"] = np.array([-30.0, 0.0])  # the downbeat's kick is the weakest
+    # 0.95 is closer to the hit (35 ms) than the downbeat 1.04 (55 ms); 90 ms apart, beyond the downbeat tolerance
+    beats = {"bpm": 120.0, "beats": [0.95, 1.04, 2.0], "downbeats": [1.04], "tracker": "beatthis"}
+    r = analyze_beats(_song(tmp_path), beats=beats, drum_hits=hits, hit_types=["kick"],
+                      hit_percentiles={"kick": 90}, hit_window_ms=60, debug=True)
+    assert _interior(r) == [0.985, 2.0]
+    rows = {x["time"]: x for x in r["debug"]}
+    assert rows[0.985]["downbeat"] and rows[0.95]["reason"] == "hit taken"
+
+
+def test_downbeat_near_the_start_is_not_dropped_for_spacing(tmp_path):
+    hits = _hits([0.09, 0.5], [{"kick", "hat"}, {"kick"}])
+    beats = {"bpm": 120.0, "beats": [0.08, 0.5, 1.0], "downbeats": [0.08], "tracker": "beatthis"}
+    r = analyze_beats(_song(tmp_path), beats=beats, drum_hits=hits, hit_types=["kick"], min_interval=0.15)
+    assert _interior(r) == [0.09, 0.5]
+    beats["downbeats"] = []  # an ordinary beat this close to the start still respects min_interval
+    r = analyze_beats(_song(tmp_path), beats=beats, drum_hits=hits, hit_types=["kick"], min_interval=0.15)
+    assert _interior(r) == [0.5]
+
+
+def test_too_close_keeps_the_stronger_hit(tmp_path):
+    hits = _hits([1.0, 1.1, 2.0], [{"kick"}, {"snare"}, {"kick"}], strengths=[0.3, 0.9, 0.5])
+    beats = {"bpm": 120.0, "beats": [1.0, 1.1, 2.0], "downbeats": [3.0], "tracker": "beatthis"}  # no downbeat near
+    r = analyze_beats(_song(tmp_path), beats=beats, drum_hits=hits,
+                      hit_types=["kick", "snare"], min_interval=0.2, debug=True)
+    assert _interior(r) == [1.1, 2.0]  # the earlier, weaker 1.0 goes
+    rows = {x["time"]: x for x in r["debug"]}
+    assert rows[1.0]["reason"] == "too close" and r["cut_hits"] == ["snare", "kick"]
+
+
+def test_hit_column_never_shows_a_counted_type_on_a_dropped_no_hit_row(tmp_path):
+    song = _song(tmp_path)
+    h = dh.classify(sf.read(song)[0].astype(np.float32), SR)
+    r = analyze_beats(song, beats=_beats([0.5 * k for k in range(1, 10)]), subdivide=4, drum_hits=h,
+                      hit_types=["kick", "snare"], hit_percentiles={"kick": 60, "snare": 60}, debug=True)
+    for x in r["debug"]:
+        if x["reason"] == "no hit":
+            assert "K" not in x["hit"] and "S" not in x["hit"]
+        if x["reason"] == "weak hit":
+            assert x["hit"].replace("+H", "").replace("H+", "").islower()
+    assert {x["reason"] for x in r["debug"] if not x["kept"]} <= {"no hit", "weak hit", "hit taken", "too close"}
 
 
 def test_defaults_add_no_hit_keys(tmp_path):

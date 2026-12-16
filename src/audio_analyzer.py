@@ -67,6 +67,7 @@ class _Candidate:
     lead: int = 0  # --lead-frames: frames the kept cut was actually moved earlier
     hit: str | None = None  # --hits: drum types within the hit window, e.g. "K+S" ("" = none)
     hit_kind: str | None = None  # --hits: chosen type of the hit a kept cut snapped to
+    hit_index: int | None = None  # --hits: drum onset assigned to this candidate (one candidate per onset)
 
 
 def _onset_envelope(y_percussive: np.ndarray, sr: int) -> np.ndarray:
@@ -465,23 +466,115 @@ def _lead_cuts(cands: list[_Candidate], duration: float, lead_frames: int, fps: 
 DEFAULT_HIT_WINDOW_MS = 40.0
 
 
-def _hit_filter(cands: list[_Candidate], hits: dict, chosen: np.ndarray, window: float) -> None:
-    """``--hits``: label every candidate with the drum types near it; drop live ones with no chosen hit.
+def _hit_rank(c: _Candidate) -> int:
+    """--hits priority: downbeats (and drop-start hard cuts) 0, other beats 1, inserted sub points 2."""
+    return 0 if (c.downbeat or c.hard) else (1 if c.sub == 0 else 2)
 
-    ``hits`` is ``src.drum_hits.classify`` output and ``chosen`` the mask of
-    onsets carrying a chosen type (strength percentile applied). A
-    candidate's ``hit`` lists the types of every onset within ``+/-window``
-    of its detection time; a live candidate without a chosen onset in that
-    window is dropped with reason ``no hit``.
+
+def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], strong: np.ndarray,
+                 window: float) -> None:
+    """``--hits``: give every live candidate its own chosen-type drum hit, or drop it.
+
+    A hit is *eligible* for a candidate when it lies within ``+/-window`` of
+    the candidate's detection time and carries a chosen type. On inserted sub
+    points it must also pass its type's strength percentile (``strong``);
+    beats and downbeats take any chosen-type hit, so the percentile only
+    thins out ghost notes between beats.
+
+    Candidates claim hits in priority order (``_hit_rank``: downbeats, then
+    beats, then sub points; ties: closest to its hit, then earlier), each
+    taking its strongest unclaimed eligible hit, so a hit two grid points
+    compete for goes to the downbeat/beat, else the closer point, and each hit
+    yields at most one cut. A live candidate left without a hit is dropped:
+    ``hit taken`` (its eligible hits went to higher-priority points),
+    ``weak hit`` (only hits below the percentile) or ``no hit``.
+
+    ``c.hit`` is the debug label from the same decision: a chosen type in
+    upper case counts for this candidate, lower case means it is there but
+    below the percentile; other types are shown as found.
     """
-    from src.drum_hits import label
+    from src.drum_hits import LETTER, TYPES
 
     times = np.asarray(hits["times"], float)
+    strengths = np.asarray(hits["strengths"], float)
+    typed = np.array([any(k in s for k in hit_types) for s in hits["types"]], dtype=bool)
+    eligible: dict[int, list[int]] = {}
     for c in cands:
         near = np.flatnonzero(np.abs(times - c.time) <= window + 1e-9)
-        c.hit = label(set().union(*[hits["types"][i] for i in near]) if near.size else set())
-        if c.reason is None and not chosen[near].any():
-            c.reason = "no hit"
+        sub_point = _hit_rank(c) == 2
+        ok = [int(i) for i in near if typed[i] and (strong[i] or not sub_point)]
+        eligible[id(c)] = ok
+        letters = []
+        for k in TYPES:
+            on = [i for i in near if k in hits["types"][i]]
+            if not on:
+                continue
+            counted = k not in hit_types or any(i in ok for i in on)
+            letters.append(LETTER[k] if counted else LETTER[k].lower())
+        c.hit = "+".join(letters)
+        c.hit_index = None
+
+    def best(c):
+        return max(eligible[id(c)], key=lambda i: (strengths[i], -abs(times[i] - c.time)))
+
+    live = [c for c in cands if c.reason is None and eligible[id(c)]]
+    claimed: set[int] = set()
+    for c in sorted(live, key=lambda c: (_hit_rank(c), abs(times[best(c)] - c.time), c.time)):
+        free = [i for i in eligible[id(c)] if i not in claimed]
+        if free:
+            i = max(free, key=lambda i: (strengths[i], -abs(times[i] - c.time)))
+            claimed.add(i)
+            c.hit_index = i
+            c.hit_kind = next(k for k in hit_types if k in hits["types"][i])
+    for c in cands:
+        if c.reason is None and c.hit_index is None:
+            if eligible[id(c)]:
+                c.reason = "hit taken"
+            elif any(ch.islower() for ch in c.hit):
+                c.reason = "weak hit"
+            else:
+                c.reason = "no hit"
+
+
+def _space_hit_cuts(cands: list[_Candidate], duration: float, beat_offset: float, strengths: np.ndarray) -> None:
+    """``--hits`` spacing: of cuts closer than their gap, the stronger hit survives (not the earlier one).
+
+    Kept candidates are visited by priority: downbeats/hard cuts first, then
+    by the strength of their assigned hit, then earlier; one is kept when no
+    already-kept cut lies closer than its gap. The gap to the song's start and
+    end also applies, except to downbeats (a downbeat with a hit is never
+    dropped for spacing). Cuts outside ``(0, duration)`` are dropped as
+    ``out of range``.
+    """
+    for c in cands:
+        c.cut_time = c.time + beat_offset
+    live = [c for c in cands if c.reason is None]
+    order = sorted(live, key=lambda c: (_hit_rank(c) != 0, -float(strengths[c.hit_index]), c.time))
+    kept: list[float] = []
+    for c in order:
+        t = c.cut_time
+        if not 0.0 < t < duration:
+            c.reason = "out of range"
+        elif _hit_rank(c) != 0 and (t < c.gap or duration - t < c.gap):
+            c.reason = "too close"
+        elif any(abs(t - k) < c.gap for k in kept):
+            c.reason = "too close"
+        else:
+            kept.append(t)
+
+
+def _snap_to_assigned(cands: list[_Candidate], duration: float, beat_offset: float, times: np.ndarray) -> list[float]:
+    """Move each kept cut to its assigned hit (plus ``beat_offset``), never past a neighbouring cut."""
+    kept = sorted((c for c in cands if c.reason is None), key=lambda c: c.cut_time)
+    prev = 0.0
+    for i, c in enumerate(kept):
+        nxt = kept[i + 1].cut_time if i + 1 < len(kept) else duration
+        new = float(times[c.hit_index]) + beat_offset
+        if prev < new < nxt and 0.0 < new < duration:
+            c.snap_ms = (new - c.cut_time) * 1000.0
+            c.cut_time = new
+        prev = c.cut_time
+    return [0.0] + [round(c.cut_time, 6) for c in kept] + [round(duration, 6)]
 
 
 def _subdivide(times: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -846,12 +939,12 @@ def analyze_beats(
         drum_hits: ``src.drum_hits.classify`` output for the drums stem
             (``times``, ``strengths``, ``types``, ``type_strength``).
         hit_types: With ``drum_hits``, the types that get cuts (``kick``,
-            ``snare``, ``hat``). After every other gate, a live candidate
-            needs an onset of a chosen type within ``+/-hit_window_ms`` of its
-            detection time (else reason ``no hit``); hits below their type's
-            ``hit_percentiles`` percentile do not count. After spacing, kept
-            cuts snap to the strongest chosen hit in that window (the
-            ``snap_to_onset`` logic, replacing it), then ``beat_offset`` and
+            ``snare``, ``hat``). After every other gate, every live candidate
+            gets its own chosen-type hit within ``+/-hit_window_ms`` or is
+            dropped (``_assign_hits``: priority downbeats > beats > sub
+            points, ``hit_percentiles`` thins sub points only); spacing keeps
+            the stronger hit (``_space_hit_cuts``); kept cuts snap to their hit
+            (replacing ``snap_to_onset``), then ``beat_offset`` and
             ``lead_frames`` apply as usual. Debug rows gain ``hit`` (types near
             every candidate, e.g. ``K+S``); the result gains ``hits`` (counts)
             and ``cut_hits`` (the chosen type of each interior cut).
@@ -1052,20 +1145,22 @@ def analyze_beats(
                          "groups": _relative_gate(cands, gate_percentile, gate_main_percentile)}
     if gate_audio:
         extra["gate_source"] = gate_source
+    if downbeat_times.size:
+        for c in cands:
+            c.downbeat = bool(np.min(np.abs(downbeat_times - c.time)) <= DOWNBEAT_TOLERANCE)
     if hit_types:
         if drum_hits is None:
             raise ValueError("hit_types needs drum_hits (the classified drums stem)")
         from src.drum_hits import chosen_hits
 
-        chosen = chosen_hits(drum_hits, list(hit_types), hit_percentiles)
-        hit_t = np.asarray(drum_hits["times"], float)[chosen]
-        hit_s = np.asarray(drum_hits["strengths"], float)[chosen]
-        hit_window = hit_window_ms / 1000.0
-        _hit_filter(cands, drum_hits, chosen, hit_window)
-    if downbeat_times.size:
-        for c in cands:
-            c.downbeat = bool(np.min(np.abs(downbeat_times - c.time)) <= DOWNBEAT_TOLERANCE)
-    cut_points = _space_cuts(cands, duration, beat_offset)
+        strong = chosen_hits(drum_hits, list(hit_types), hit_percentiles)
+        hit_all_t = np.asarray(drum_hits["times"], float)
+        hit_all_s = np.asarray(drum_hits["strengths"], float)
+        _assign_hits(cands, drum_hits, list(hit_types), strong, hit_window_ms / 1000.0)
+        _space_hit_cuts(cands, duration, beat_offset, hit_all_s)
+        cut_points = [0.0] + sorted(round(c.cut_time, 6) for c in cands if c.reason is None) + [round(duration, 6)]
+    else:
+        cut_points = _space_cuts(cands, duration, beat_offset)
     if snare_rule is not None:
         cut_points = _add_timed_snares(cands, cut_points, duration, snare_after_min, snare_after_max, snare_min_db)
     snap = snap_to_onset > 0 or bool(hit_types)
@@ -1081,21 +1176,14 @@ def analyze_beats(
                                 snap_to_onset / 1000.0)
         extra["snap_to_onset"] = snap_to_onset
     if hit_types:
-        cut_points = _snap_cuts(cands, duration, beat_offset, hit_t, hit_s, hit_window)
-        for c in cands:
-            if c.reason is None:
-                d = np.abs(hit_t - (c.cut_time - beat_offset))
-                i = int(np.argmin(d)) if d.size else -1
-                kinds = [k for k in hit_types if i >= 0 and d[i] <= hit_window + 1e-6
-                         and k in drum_hits["types"][int(np.flatnonzero(chosen)[i])]]
-                c.hit_kind = kinds[0] if kinds else None
+        cut_points = _snap_to_assigned(cands, duration, beat_offset, hit_all_t)
         from src.drum_hits import counts
 
         kept = sorted((c for c in cands if c.reason is None), key=lambda c: c.cut_time)
         extra["cut_hits"] = [c.hit_kind for c in kept]
         extra["hits"] = {"types": list(hit_types), "window_ms": hit_window_ms,
                          "percentiles": {k: float((hit_percentiles or {}).get(k, 0.0)) for k in hit_types},
-                         "onsets": counts(drum_hits["types"]), "chosen_onsets": int(chosen.sum()),
+                         "onsets": counts(drum_hits["types"]), "chosen_onsets": int(strong.sum()),
                          "cuts": {k: sum(c.hit_kind == k for c in kept) for k in hit_types}}
     if lead_frames:
         cut_points = _lead_cuts(cands, duration, lead_frames, fps)

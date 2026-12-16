@@ -40,7 +40,8 @@ def _skip_reason(argv):
         return f"needs {song.relative_to(ROOT)}"
     if importlib.util.find_spec("beat_this") is None:
         return "needs Beat This! (requirements-ai.txt)"
-    needs_stems = "--auto" in argv or "--hits" in argv or "preset" in argv[1] and "daynight" in argv[1]
+    preset = (ROOT / argv[1]).read_text(encoding="utf-8") if argv[0] == "--preset" else ""
+    needs_stems = "--auto" in argv or "--hits" in argv or "hits:" in preset
     if needs_stems and not stems_mod.cached_stems(stems_mod.stem_dir(song, ROOT / ".cache" / "stems")):
         return "needs cached Demucs stems in .cache/stems (run the command once)"
     return None
