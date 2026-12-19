@@ -351,7 +351,7 @@ def _fake_run(monkeypatch, tmp_path, extra=None):
                 **(extra or {})}
 
     monkeypatch.setattr(cli, "analyze_beats", fake)
-    monkeypatch.setattr(dh, "classify", lambda y, sr: FAKE)
+    monkeypatch.setattr(dh, "classify", lambda y, sr, y_bass=None: seen.update(y_bass=y_bass) or FAKE)
     return seen
 
 
@@ -361,6 +361,7 @@ def test_cli_hits_classify_the_drums_stem(tmp_path, monkeypatch):
     st = str(tmp_path / "st")
     assert cli.main(["--audio", song, "--dry-run", "--hits", "kick,snare", "--stems-dir", st]) == 0
     assert seen["drum_hits"] is FAKE and seen["hit_types"] == ["kick", "snare"]
+    assert seen["y_bass"] is not None  # the bass stem goes to the 808 detection
     assert seen["hit_window_ms"] == 40.0 and seen["hit_percentiles"]["snare"] == 0.0
     seen.clear()
     assert cli.main(["--audio", song, "--dry-run", "--hits", "kick", "--snap-to-onset", "25", "--stems-dir", st]) == 0

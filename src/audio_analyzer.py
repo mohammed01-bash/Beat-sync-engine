@@ -491,13 +491,15 @@ def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], stro
 
     ``c.hit`` is the debug label from the same decision: a chosen type in
     upper case counts for this candidate, lower case means it is there but
-    below the percentile; other types are shown as found.
+    below the percentile; other types are shown as found. A kick from the
+    bass stem (``hits["k808"]``) reads ``K808``.
     """
     from src.drum_hits import LETTER, TYPES
 
     times = np.asarray(hits["times"], float)
     strengths = np.asarray(hits["strengths"], float)
     typed = np.array([any(k in s for k in hit_types) for s in hits["types"]], dtype=bool)
+    k808 = hits.get("k808")
     eligible: dict[int, list[int]] = {}
     for c in cands:
         near = np.flatnonzero(np.abs(times - c.time) <= window + 1e-9)
@@ -510,7 +512,8 @@ def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], stro
             if not on:
                 continue
             counted = k not in hit_types or any(i in ok for i in on)
-            letters.append(LETTER[k] if counted else LETTER[k].lower())
+            letter = LETTER[k] + ("808" if k == "kick" and k808 is not None and any(k808[i] for i in on) else "")
+            letters.append(letter if counted else letter.lower())
         c.hit = "+".join(letters)
         c.hit_index = None
 
@@ -937,7 +940,8 @@ def analyze_beats(
             ``0`` (default) changes nothing.
         fps: Output frame rate for ``lead_frames`` (default ``30``).
         drum_hits: ``src.drum_hits.classify`` output for the drums stem
-            (``times``, ``strengths``, ``types``, ``type_strength``).
+            (``times``, ``strengths``, ``types``, ``type_strength``; with the
+            bass stem also ``k808``, ``added_808``, ``bleed_kicks``).
         hit_types: With ``drum_hits``, the types that get cuts (``kick``,
             ``snare``, ``hat``). After every other gate, every live candidate
             gets its own chosen-type hit within ``+/-hit_window_ms`` or is
@@ -1185,6 +1189,11 @@ def analyze_beats(
                          "percentiles": {k: float((hit_percentiles or {}).get(k, 0.0)) for k in hit_types},
                          "onsets": counts(drum_hits["types"]), "chosen_onsets": int(strong.sum()),
                          "cuts": {k: sum(c.hit_kind == k for c in kept) for k in hit_types}}
+        if "k808" in drum_hits:
+            k808 = np.asarray(drum_hits["k808"], bool)
+            extra["hits"]["k808"] = {"onsets": int(k808.sum()), "added": int(drum_hits.get("added_808", 0)),
+                                     "bleed": int(drum_hits.get("bleed_kicks", 0)),
+                                     "cuts": sum(bool(k808[c.hit_index]) and c.hit_kind == "kick" for c in kept)}
     if lead_frames:
         cut_points = _lead_cuts(cands, duration, lead_frames, fps)
         extra.update(lead_frames=lead_frames, fps=fps)

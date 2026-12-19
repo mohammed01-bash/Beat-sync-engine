@@ -38,6 +38,7 @@ REL_DB = 12.0
 RISE_DB = 3.0
 NOISE_REL_DB = 6.0  # snare noise burst: within this of the song's loud 2-6 kHz hits (kicks sit ~9-20 dB below)
 CLASSIFIERS = ("bands",)
+MERGE_SECONDS = 0.04  # a bass-stem 808 attack and a drums-stem onset this close are one hit
 
 
 def parse_hit_types(text: str) -> list[str]:
@@ -145,19 +146,150 @@ def classify_features(feats: dict[str, dict[str, np.ndarray]]) -> tuple[list[set
     return types, {t: rel[TYPE_BAND[t]] for t in TYPES}
 
 
-def classify(y: np.ndarray, sr: int) -> dict:
+def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None) -> dict:
     """Onsets of a drums signal with their types: ``{"times", "strengths", "types", "type_strength"}``.
 
     ``strengths`` are the normalized onset strengths, ``types`` a set per
     onset, ``type_strength[type]`` that type's band level relative to the
     song (dB, per onset), used by ``--hit-strength-percentile``.
+
+    With ``y_bass`` (the Demucs bass stem at the same ``sr``), 808 kicks are
+    merged in by ``add_808``; the result then also has ``k808`` (one bool per
+    onset), ``bleed_kicks`` and ``added_808`` when anything changed. Songs
+    where nothing changes get the drums-only result unchanged.
     """
     from src.audio_analyzer import _onset_peaks
 
     times, strengths = _onset_peaks(y, sr)
-    types, type_strength = classify_features(band_features(y, sr, times))
-    return {"times": np.asarray(times, float), "strengths": np.asarray(strengths, float),
+    feats = band_features(y, sr, times)
+    types, type_strength = classify_features(feats)
+    hits = {"times": np.asarray(times, float), "strengths": np.asarray(strengths, float),
             "types": types, "type_strength": type_strength}
+    if y_bass is not None:
+        hits = add_808(hits, feats, y, y_bass, sr)
+    return hits
+
+
+# ---- 808 kicks (Demucs puts them in the bass stem, or splits them across both) ------------------------
+LOW_RISE_DB = 6.0  # an 808 attack: the low band of drums + bass jumps at least this much
+LOW_REL_DB = 12.0  # ... to within this of that low band's loud level (P95 over the song)
+REAL_KICK_DB = 12.0  # a drums-stem kick is real when its low band is within this of the bass stem's and the low end's
+AUDIBLE_DB = 24.0  # the bass stem takes part only when its low band is within this of the drums stem's
+AFTER_KICK_SECONDS = 0.12  # bass rising this soon after a real kick is that kick's layer or sidechain swell
+
+
+def _low_db(y: np.ndarray, sr: int) -> np.ndarray:
+    """30-150 Hz level per ``HOP`` frame (dB), the ``band_features`` STFT."""
+    import librosa
+
+    power = np.abs(librosa.stft(y, n_fft=N_FFT, hop_length=HOP, center=True)) ** 2
+    return _band_db(power, librosa.fft_frequencies(sr=sr, n_fft=N_FFT), BANDS["low"])
+
+
+def low_attacks(y_low: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``(times, strengths, level_db)`` of sharp attacks in the 30-150 Hz band of ``y_low``.
+
+    Peak-picked positive change of the band level; an attack is kept when
+    the band rises at least ``LOW_RISE_DB`` over the 30 ms before it and
+    reaches within ``LOW_REL_DB`` of the band's P95, so a sustained or
+    decaying 808 (no new attack) gives nothing. ``strengths`` are the rises
+    normalized to the largest, ``level_db`` the level relative to the P95.
+    """
+    import librosa
+
+    empty = (np.zeros(0), np.zeros(0), np.zeros(0))
+    if y_low.size == 0 or not np.any(y_low):
+        return empty
+    db = _low_db(y_low, sr)
+    flux = np.maximum(0.0, np.diff(db, prepend=db[0]))
+    peak = float(flux.max())
+    if peak <= 0:
+        return empty
+    frames = np.asarray(librosa.onset.onset_detect(onset_envelope=flux / peak, sr=sr, hop_length=HOP), int)
+    ref = float(np.percentile(db, 95))
+    post_n = max(1, int(round(POST_SECONDS * sr / HOP)))
+    pre_n = max(1, int(round(PRE_SECONDS * sr / HOP)))
+    lag = max(1, int(round(0.005 * sr / HOP)))
+    out = []
+    for f in frames:
+        post = float(db[f:f + post_n].max())
+        pre = db[max(0, f - lag - pre_n):max(0, f - lag)]
+        rise = post - (float(pre.mean()) if pre.size else -120.0)
+        if rise >= LOW_RISE_DB and post >= ref - LOW_REL_DB:
+            out.append((f * HOP / sr, rise, post - ref))
+    if not out:
+        return empty
+    t, r, lv = (np.array(v, float) for v in zip(*out))
+    return t, r / r.max(), lv
+
+
+def add_808(hits: dict, feats: dict, y_drums: np.ndarray, y_bass: np.ndarray, sr: int) -> dict:
+    """Merge 808 kicks into the drums-stem ``hits``; ``k808`` marks them.
+
+    Demucs puts an 808 in the bass stem, or splits it (the thump in the drums
+    stem, where percussive onset detection misses a smooth low attack, the
+    tail in the bass stem). Only when the bass stem carries low end (its
+    30-150 Hz P95 within ``AUDIBLE_DB`` of the drums stem's):
+
+    * a drums-stem kick whose low band is more than ``REAL_KICK_DB`` below the
+      bass stem's at the same moment, or below the P95 of drums + bass (the
+      song's low end), is 808 bleed or leakage: ``kick`` is removed;
+    * every attack of the 30-150 Hz band of drums + bass (``low_attacks``)
+      with no real drums-stem kick from ``AFTER_KICK_SECONDS`` before it to
+      ``MERGE_SECONDS`` after it (layered under a kick, or the bass swelling
+      back after a sidechained kick) is an 808 kick: merged into the nearest
+      drums-stem onset within +/-``MERGE_SECONDS`` (one hit; ``kick`` and
+      ``k808`` added there) or added as a new onset.
+
+    A real drums-stem kick always wins. Returns ``hits`` itself when nothing
+    changed, so songs with real kicks and no 808 keep their exact result.
+    """
+    n = min(y_drums.size, y_bass.size)
+    if n == 0:
+        return hits
+    d_db, b_db = _low_db(y_drums[:n], sr), _low_db(y_bass[:n], sr)
+    if float(np.percentile(b_db, 95)) < float(np.percentile(d_db, 95)) - AUDIBLE_DB:
+        return hits
+    times = np.asarray(hits["times"], float)
+    types = [set(t) for t in hits["types"]]
+    d_low = np.asarray(feats["low"]["post"], float)
+    b_at = band_features(y_bass, sr, times)["low"]["post"]
+    low_ref = float(np.percentile(_low_db(y_drums[:n] + y_bass[:n], sr), 95))
+    real = np.array(["kick" in t and d_low[i] >= max(b_at[i], low_ref) - REAL_KICK_DB
+                     for i, t in enumerate(types)], bool)
+    bleed = [i for i, t in enumerate(types) if "kick" in t and not real[i]]
+    for i in bleed:
+        types[i].discard("kick")
+
+    a_times, a_strengths, a_level = low_attacks(y_drums[:n] + y_bass[:n], sr)
+    real_t = times[real]
+    k808 = np.zeros(times.size, dtype=bool)
+    kick_level = np.asarray(hits["type_strength"]["kick"], float).copy()
+    added = []
+    for t, st, lv in zip(a_times, a_strengths, a_level):
+        if real_t.size and np.any((real_t >= t - AFTER_KICK_SECONDS - 1e-9) & (real_t <= t + MERGE_SECONDS + 1e-9)):
+            continue
+        near = np.flatnonzero(np.abs(times - t) <= MERGE_SECONDS + 1e-9)
+        if near.size:
+            i = int(near[np.argmin(np.abs(times[near] - t))])
+            types[i].add("kick")
+            k808[i] = True
+            kick_level[i] = lv
+        else:
+            added.append((float(t), float(st), float(lv)))
+    if not bleed and not k808.any() and not added:
+        return hits
+    out_t = list(times) + [a[0] for a in added]
+    out_s = list(np.asarray(hits["strengths"], float)) + [a[1] for a in added]
+    types += [{"kick"} for _ in added]
+    flags = list(k808) + [True] * len(added)
+    ts = {k: list(np.asarray(v, float)) + [-120.0] * len(added) for k, v in hits["type_strength"].items()}
+    ts["kick"] = list(kick_level) + [a[2] for a in added]
+    order = np.argsort(np.asarray(out_t), kind="stable")
+    return {"times": np.asarray(out_t, float)[order], "strengths": np.asarray(out_s, float)[order],
+            "types": [types[i] for i in order],
+            "type_strength": {k: np.asarray(v, float)[order] for k, v in ts.items()},
+            "k808": np.asarray(flags, dtype=bool)[order], "bleed_kicks": len(bleed), "added_808": len(added)}
 
 
 def counts(types: list[set]) -> dict[str, int]:

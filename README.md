@@ -69,7 +69,8 @@ rated perfect are in `presets/*_perfect.yaml`. `tests/test_baselines.py` pins th
 ## Known limitations
 
 - The section density filter can skip hits in quiet intros.
-- 808 kicks (long sub-bass tones) are not recognised as kicks.
+- 808 kicks count only on a new attack: a held or gliding 808 gives no cut.
+- Claps that look like hi-hats in the drums stem (no mid band) stay hats.
 - Fast, soft rolls are missed.
 
 ## Roadmap

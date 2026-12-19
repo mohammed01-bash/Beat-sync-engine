@@ -165,7 +165,9 @@ def build_parser() -> argparse.ArgumentParser:
                              "--beat-offset and --lead-frames apply as usual. LIST: kick, snare, hat, "
                              "all, or a comma list such as kick,snare. --debug adds a 'Hit' column "
                              "(K, S, H, K+S, ...) and per-type counts; --click uses a different pitch "
-                             "per type. With --auto it replaces the relative gate. 'off' or 'none' "
+                             "per type. 808 kicks (Demucs puts them in the bass stem) count as kicks: "
+                             "debug 'K808' and an '808' line. With --auto it replaces the relative "
+                             "gate. 'off' or 'none' "
                              "disables it (default: off; with --auto: kick,snare).")
     parser.add_argument("--hit-strength-percentile", metavar="P|TYPE=P,...", default=None,
                         help="--hits: drop weak hits, below this percentile (0-100) of their type's "
@@ -589,7 +591,9 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         from src.drum_hits import classify
 
         y_dr, sr_dr = librosa.load(stems["drums"], sr=None, mono=True)
-        kwargs.update(drum_hits=classify(y_dr, sr_dr), hit_types=args.hit_types,
+        # 808 kicks live in the bass stem (src.drum_hits.add_808).
+        y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0] if stems.get("bass") else None
+        kwargs.update(drum_hits=classify(y_dr, sr_dr, y_bass), hit_types=args.hit_types,
                       hit_percentiles=args.hit_percentiles,
                       hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)
     density_method = None
@@ -652,6 +656,10 @@ def adaptive_summary(analysis: dict) -> list[str]:
                      f"chosen {'+'.join(LETTER[k] for k in hits['types'])} within +/-{hits['window_ms']:g} ms"
                      + (f" ({pct})" if pct else "") + f": {hits['chosen_onsets']} hits; cuts "
                      + ", ".join(f"{LETTER[k]} {n}" for k, n in hits["cuts"].items()))
+        if "k808" in hits:  # only when the bass stem changed something
+            k = hits["k808"]
+            lines.append(f"808 (bass stem): {k['onsets']} kick onsets marked 808 ({k['added']} new), "
+                         f"{k['bleed']} drums-stem kicks dropped as 808 bleed; cuts on 808 kicks {k['cuts']}")
     if analysis.get("lead_frames"):
         lines.append(f"Lead: cuts placed {analysis['lead_frames']} frame(s) at {analysis['fps']:g} fps "
                      f"before the hit (Time is final)")
