@@ -33,6 +33,9 @@ from src.video_builder import (
 
 # Options never read from or written to a preset (the preset machinery itself).
 PRESET_META_KEYS = ("help", "preset", "save_preset")
+# What --auto turns on unless the user (command line or preset) set it.
+AUTO_DEFAULTS = {"hits": "kick,snare", "subdivide": 4}
+HITS_OFF = ("off", "none")
 AUTO_DESTS = ("mode", "start_bpm", "min_level_db", "min_interval", "beat_step")
 # Per-run inputs/outputs: a preset may set them, but --save-preset leaves them out
 # so a saved preset holds only tuning options and can be reused across songs.
@@ -77,7 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-interval", type=float, default=None,
                         help="Minimum segment length in seconds, applied exactly as given "
                              "(any value >= 0, including 0). Default: 0.0 in beats/spikes mode; "
-                             "in drops mode 0.25 outside drops and 0.12 inside.")
+                             "in drops mode 0.25 outside drops and 0.12 inside. --auto derives it "
+                             "from the beat period unless you set it (--min-interval 0 = no spacing).")
     parser.add_argument("--min-level-db", type=float, default=None,
                         help="Drop candidate cuts (drop-start hard cuts included) whose peak "
                              "level (max |sample| within +/-30 ms, dBFS; debug 'Level(dB)') is "
@@ -161,16 +165,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "--beat-offset and --lead-frames apply as usual. LIST: kick, snare, hat, "
                              "all, or a comma list such as kick,snare. --debug adds a 'Hit' column "
                              "(K, S, H, K+S, ...) and per-type counts; --click uses a different pitch "
-                             "per type. With --auto it replaces the relative gate (default: off).")
+                             "per type. With --auto it replaces the relative gate. 'off' or 'none' "
+                             "disables it (default: off; with --auto: kick,snare).")
     parser.add_argument("--hit-strength-percentile", metavar="P|TYPE=P,...", default=None,
                         help="--hits: drop weak hits, below this percentile (0-100) of their type's "
                              "band level in the song; one number for every type or per type, e.g. "
                              "kick=30,snare=10 (default: 0, keep all).")
-    parser.add_argument("--min-grid-step", type=float, default=0.0, metavar="SECONDS",
-                        help="beats mode: when --subdivide would put grid points closer than this, "
-                             "use its largest divisor that does not (e.g. 4 -> 2 on a half-time "
-                             "88 BPM grid with 0.2, while 68 BPM 16ths at 0.22 s stay). --debug "
-                             "prints the grid used (default: 0, off).")
     parser.add_argument("--drum-classifier", choices=["bands"], default="bands",
                         help="--hits classifier: bands (default) = per-song relative band energy "
                              "(kick 30-150 Hz, snare/clap 150 Hz-2 kHz plus a 2-6 kHz noise burst, "
@@ -249,8 +249,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "analyze the song for --mode, --start-bpm (with a half/double tempo "
                              "check), --min-interval (from the beat period) and --beat-step for "
                              "--style (--min-level-db too when the gate is absolute); prints a table "
-                             "of the values and why. Options you pass, or that a preset sets, are "
-                             "never changed.")
+                             "of the values and why. Also defaults to --hits kick,snare --subdivide 4. "
+                             "Options you pass, or that a preset sets, are never changed.")
     parser.add_argument("--style", choices=["fast", "medium", "smooth"], default="medium",
                         help="--auto cut density: fast (spikes, dense), medium (every beat), "
                              "smooth (every 2nd beat, longer shots) (default: medium).")
@@ -390,15 +390,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(f"{flag} must be between 0 and 100")
     if args.lead_frames < 0:
         parser.error("--lead-frames must be >= 0")
+    if args.auto:
+        # --auto defaults: kick/snare hits on a 16th-note grid. Options the user set win.
+        for dest, value in AUTO_DEFAULTS.items():
+            if dest not in args.user_set:
+                setattr(args, dest, value)
+                args.user_set |= {dest}
     from src.drum_hits import parse_hit_types, parse_strength_percentiles
 
     try:
-        args.hit_types = parse_hit_types(args.hits) if args.hits is not None else None
+        off = args.hits is None or str(args.hits).strip().lower() in HITS_OFF
+        args.hit_types = None if off else parse_hit_types(args.hits)
         args.hit_percentiles = parse_strength_percentiles(args.hit_strength_percentile)
     except ValueError as exc:
         parser.error(f"--hits: {exc}" if "--hit-strength" not in str(exc) else str(exc))
-    if not (math.isfinite(args.min_grid_step) and args.min_grid_step >= 0):
-        parser.error("--min-grid-step must be a number of seconds >= 0")
     if not (math.isfinite(args.snap_to_onset) and args.snap_to_onset >= 0):
         parser.error("--snap-to-onset must be a number of milliseconds >= 0")
     if args.min_interval is not None and args.min_interval < 0:
@@ -515,7 +520,6 @@ def analyzer_kwargs(args: argparse.Namespace) -> dict:
         gate_main_percentile=args.gate_main_percentile,
         lead_frames=args.lead_frames,
         fps=args.fps,
-        **({"min_grid_step": args.min_grid_step} if args.min_grid_step > 0 else {}),
     )
 
 
@@ -637,11 +641,6 @@ def adaptive_summary(analysis: dict) -> list[str]:
         from src.adaptive import format_section_table
 
         lines.append(format_section_table(analysis["density"], analysis.get("density_method", "")))
-    gs = analysis.get("grid_step")
-    if gs:
-        change = (f"--subdivide {gs['requested']} -> {gs['used']}" if gs["used"] != gs["requested"]
-                  else f"--subdivide {gs['used']} kept")
-        lines.append(f"Grid: {change} (step {gs['step']:.3f} s, --min-grid-step {gs['min_step']:g} s)")
     hits = analysis.get("hits")
     if hits:
         from src.drum_hits import LETTER

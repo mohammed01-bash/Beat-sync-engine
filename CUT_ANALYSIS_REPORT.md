@@ -51,7 +51,9 @@ The truth preset is in effect "every 8th-note point whose full-mix level is at l
 
 **A mix-level fallback was tested and rejected.** The rule would be: also keep DB/B/+2 points without a hit when the mix is at least −11.5 dB. It would add 26 cuts to thug and 24 to daynight, so it fails the protected-songs condition. No drum-based rule can recover these 16, which caps `--hits` recall on this song at 31/47 = 0.66.
 
-## Rule: `--min-grid-step SECONDS` (opt-in)
+## Rule: `--min-grid-step SECONDS` (opt-in; since removed)
+
+> The flag was removed in v0.1.0: no spacing rule that reduces cuts is kept. The analysis below is kept for reference.
 
 In beats mode, if the subdivided grid step (median beat period ÷ `--subdivide`) is shorter than this, the subdivision drops to its largest divisor that respects it:
 

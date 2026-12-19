@@ -17,3 +17,4 @@ dump.txt
 .venv/
 __pycache__/
 .cache/
+!docs/demo.mp4

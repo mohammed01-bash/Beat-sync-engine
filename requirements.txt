@@ -1,10 +1,11 @@
-# Core engine (also needs ffmpeg/ffprobe on PATH).
-librosa>=0.10
-numpy>=1.26
-soundfile>=0.12
-tqdm>=4.66
-PyYAML>=6.0
+# Core engine (also needs ffmpeg/ffprobe on PATH). Pinned to the tested versions (Python 3.12).
+librosa==1.0.1
+numpy==2.5.5
+scipy==1.18.1
+soundfile==0.14.0
+tqdm==4.70.1
+PyYAML==6.0.4
 # Evaluation (eval/run_eval.py).
-mir_eval>=0.7
+mir_eval==0.8.2
 # Tests.
-pytest>=8.0
+pytest==9.2.0

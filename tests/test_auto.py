@@ -153,7 +153,8 @@ def test_explicit_dests():
 def test_cli_auto_applies_choices(tmp_path, monkeypatch, capsys):
     path, _ = _accent_track(tmp_path / "a.wav", seconds=8.0)
     seen = _capture(monkeypatch)
-    assert cli.main(["--audio", path, "--dry-run", "--auto", "--style", "smooth"]) == 0
+    assert cli.main(["--audio", path, "--dry-run", "--auto", "--style", "smooth", "--hits", "off",
+                     "--subdivide", "1"]) == 0
     out = capsys.readouterr().out
     rows = {l.split("|")[0].strip(): l.split("|")[1].strip() for l in out.splitlines() if l.count("|") >= 2}
     assert "Auto settings (style: smooth" in out and rows["beat-tracker"] == "librosa"

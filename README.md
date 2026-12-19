@@ -1,0 +1,87 @@
+# Beat Sync Engine
+
+**Demo:** [docs/demo.mp4](docs/demo.mp4)
+
+Give it a song and a folder of video clips, and it cuts the clips to the music: each cut lands on a
+kick or snare hit. It runs from the command line and either renders an MP4 or exports the cut points
+as markers for DaVinci Resolve, Final Cut Pro (FCPXML) or After Effects.
+
+## Install
+
+Needs Python 3.12 and `ffmpeg`/`ffprobe` on `PATH`.
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt      # core engine
+.venv/bin/pip install -r requirements-ai.txt   # Demucs + Beat This! (needed for --auto, CPU-only torch)
+```
+
+The core runs without `requirements-ai.txt`. If an AI flag needs a missing package, the engine prints
+an install hint.
+
+## Usage
+
+```bash
+# 1. Automatic: stems, beat tracking, kick/snare hits, renders the video
+.venv/bin/python main.py --audio song.mp3 --clips-dir clips/ --output output/edit.mp4 --auto
+
+# 2. A saved tuning preset (explicit flags override preset values)
+.venv/bin/python main.py --preset presets/thug_perfect.yaml --audio song.mp3 --clips-dir clips/ --output output/edit.mp4
+
+# 3. Markers only, for DaVinci Resolve (markers.edl) / After Effects (import_markers.jsx), no render
+.venv/bin/python main.py --audio song.mp3 --auto --export-markers output/markers --timecode-start 01:00:00:00
+```
+
+Other useful options: `--dry-run --debug` prints the cut table without rendering. `--click clicks.wav`
+writes a click track so you can check the timing by ear. `--style fast|medium|smooth` sets how dense
+`--auto` cuts. `--save-preset FILE.yaml` saves the current tuning. Run `main.py --help` for the full list.
+
+### `--auto` defaults
+
+`--auto` turns on: Beat This! tracker, Demucs drums stem as the gate source, section density,
+40 ms onset snap, a 2-frame lead, and **`--hits kick,snare --subdivide 4`**. It also picks the mode,
+the tempo (with a half/double check), and a **minimum interval between cuts** derived from the beat
+period. It prints a table showing each value and the reason for it.
+
+Anything you set yourself, on the command line or in a preset, overrides the automatic value:
+
+- `--min-interval 0` turns off the automatic spacing (any value >= 0 is used as given).
+- `--hits off` turns off drum-hit cuts. `--hits kick` cuts on kicks only.
+- `--subdivide 2` uses an 8th-note grid instead of 16ths.
+
+## How it works
+
+1. **Demucs** (htdemucs) splits the song and keeps the **drums stem**. Stems are cached in `.cache/stems/`.
+2. **Beat This!** tracks beats and downbeats. The grid is subdivided into 16th notes so syncopated
+   kicks get a grid point too.
+3. Each onset in the drums stem is labelled **kick / snare / hat** from per-song relative band energy
+   (`src/drum_hits.py`). A grid point is kept only if it has its own kick or snare hit, with downbeats
+   taking priority over beats and beats over in-between points.
+4. Kept cuts snap to their hit and then move **2 frames earlier**, so the new shot is on screen when
+   the hit lands. Cut frames are `round(t * fps)` from absolute time, so the timing never drifts.
+5. Clips are cut and joined with ffmpeg, reading from proxies cached in `.cache/proxies/`.
+
+## Results
+
+Tested on 18 songs and rated by ear: most score **8-10/10**. Hand-tuned configs
+rated perfect are in `presets/*_perfect.yaml`. `tests/test_baselines.py` pins their output.
+
+## Known limitations
+
+- The section density filter can skip hits in quiet intros.
+- 808 kicks (long sub-bass tones) are not recognised as kicks.
+- Fast, soft rolls are missed.
+
+## Roadmap
+
+- Web app: upload a song and clips, preview the cuts, download the edit.
+- Evaluation: more hand-annotated songs in `eval/annotations/` and scoring with `eval/run_eval.py`.
+
+## Development
+
+```bash
+.venv/bin/pytest
+```
+
+Tests generate small synthetic audio. Baseline tests that need real songs in `input/` are skipped
+when the files are missing. `spec.md` describes the architecture and CLI.

@@ -386,7 +386,11 @@ def test_cli_auto_with_hits_replaces_the_relative_gate(tmp_path, monkeypatch):
     assert seen["gate"] == "relative"  # an explicit flag still wins
     seen.clear()
     assert cli.main(["--audio", path, "--dry-run", "--auto", "--stems-dir", st]) == 0
-    assert seen["gate"] == "relative" and "hit_types" not in seen  # --auto alone: unchanged
+    assert seen["gate"] == "absolute" and seen["hit_types"] == ["kick", "snare"]  # --auto default hits
+    assert seen["subdivide"] == 4
+    seen.clear()
+    assert cli.main(["--audio", path, "--dry-run", "--auto", "--hits", "off", "--stems-dir", st]) == 0
+    assert seen["gate"] == "relative" and "hit_types" not in seen  # --hits off: relative gate
 
 
 def test_adaptive_choices_without_hits_unchanged(monkeypatch):
