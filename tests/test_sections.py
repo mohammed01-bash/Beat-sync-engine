@@ -148,7 +148,7 @@ def test_cli_sections_printed_and_exported(tmp_path, monkeypatch, capsys):
     rows = [r for r in csv.DictReader(open(out / "markers.csv", newline="")) if r["type"].startswith("section")]
     assert [r["label"] for r in rows[::2]] == ["intro", "drop", "outro"]
     assert "|C:ResolveColorYellow |M:Intro (section 1)" in (out / "markers.edl").read_text()
-    names = [m.get("value") for m in ET.parse(out / "timeline.fcpxml").getroot().iter("marker")]
+    names = [n for m in ET.parse(out / "timeline.fcpxml").getroot().iter("marker") for n in m.get("value").split(" / ")]
     assert "Drop (section 2)" in names
     import json
     data = json.loads((out / "markers.json").read_text())

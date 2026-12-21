@@ -233,3 +233,54 @@ def test_invalid_export_arguments(tmp_path):
         export_markers(_analysis(), tmp_path, 0, _audio(tmp_path))
     with pytest.raises(ValueError):
         export_markers(_analysis(), tmp_path, 30, _audio(tmp_path), timecode_start="00:00:00:30")
+
+
+# ---- DaVinci Resolve: one marker per frame, media paths --------------------------------------------------
+
+def test_fcpxml_merges_markers_on_the_same_frame(tmp_path):
+    """Resolve keeps one marker per frame: a cut on a downbeat becomes one marker carrying both."""
+    analysis = _analysis(drops=[(1.0, 2.0)])
+    analysis["downbeats"] = [0.5, 1.5]
+    paths = export_markers(analysis, tmp_path, 30, _audio(tmp_path))
+    markers = ET.parse(paths["fcpxml"]).getroot().findall(".//marker")
+    starts = [m.get("start") for m in markers]
+    assert len(starts) == len(set(starts))
+    by_start = {m.get("start"): m for m in markers}
+    both = by_start["15/30s"]
+    assert both.get("value") == "Cut 001 / Bar 001" and both.get("note") == "level -3.21 dB, bass 0.410; downbeat"
+    assert by_start["45/30s"].get("value") == "Bar 002"
+    drop = by_start["30/30s"]  # cut 002 and the drop start share frame 30: the drop's duration is kept
+    assert drop.get("value") == "Cut 002 / Drop 1" and _rat(drop.get("duration")) == Fraction(30, 30)
+    # no marker is lost: every collected marker is named once
+    in_fcpxml = [n for m in markers for n in m.get("value").split(" / ")]
+    assert in_fcpxml == [m["name"] for m in collect_markers(analysis)] and len(markers) == 4
+
+
+def test_fcpxml_media_paths_absolute_and_relative(tmp_path):
+    song_dir = tmp_path / "my music"
+    song_dir.mkdir()
+    song = song_dir / "a song.wav"
+    sf.write(str(song), np.zeros((4410, 2)), 44100)
+    out = tmp_path / "exports" / "run 1"
+    absolute = export_markers(_analysis(), out, 30, str(song))
+    src = ET.parse(absolute["fcpxml"]).getroot().find(".//media-rep").get("src")
+    assert src == song.resolve().as_uri() and src.startswith("file:///") and "%20" in src
+    relative = export_markers(_analysis(), out, 30, str(song), media_paths="relative")
+    src = ET.parse(relative["fcpxml"]).getroot().find(".//media-rep").get("src")
+    assert src == "../../my%20music/a%20song.wav"
+    # resolving the relative URL from the FCPXML's folder finds the song
+    import urllib.parse
+    assert (out / urllib.parse.unquote(src)).resolve() == song.resolve()
+    with pytest.raises(ValueError):
+        export_markers(_analysis(), out, 30, str(song), media_paths="nope")
+
+
+def test_cli_marker_paths_flag(tmp_path, monkeypatch):
+    import main as cli
+
+    args = cli.parse_args(["--audio", "x.mp3", "--dry-run", "--export-markers", str(tmp_path),
+                           "--marker-paths", "relative"])
+    assert args.marker_paths == "relative"
+    assert cli.parse_args(["--audio", "x.mp3", "--dry-run"]).marker_paths == "absolute"
+    with pytest.raises(SystemExit):
+        cli.parse_args(["--audio", "x.mp3", "--dry-run", "--marker-paths", "other"])

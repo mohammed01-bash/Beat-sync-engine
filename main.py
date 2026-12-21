@@ -39,7 +39,7 @@ HITS_OFF = ("off", "none")
 AUTO_DESTS = ("mode", "start_bpm", "min_level_db", "min_interval", "beat_step")
 # Per-run inputs/outputs: a preset may set them, but --save-preset leaves them out
 # so a saved preset holds only tuning options and can be reused across songs.
-PRESET_RUN_KEYS = ("audio", "clips_dir", "output", "dry_run", "click", "export_markers")
+PRESET_RUN_KEYS = ("audio", "clips_dir", "output", "dry_run", "click", "export_markers", "marker_paths")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -265,6 +265,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "timeline.fcpxml (FCPXML 1.9), markers.json + import_markers.jsx "
                              "(After Effects). Timecodes use --fps. Works with --dry-run; without "
                              "--clips-dir/--output nothing is rendered.")
+    parser.add_argument("--marker-paths", choices=["absolute", "relative"], default="absolute",
+                        help="Media path in the exported timeline.fcpxml: absolute file:// URI (default; "
+                             "Resolve/Final Cut find the song without relinking) or relative to the "
+                             "export folder (keeps working when both folders move together).")
     parser.add_argument("--timecode-start", default="00:00:00:00", metavar="HH:MM:SS:FF",
                         help="Timecode of the song's first frame in exported markers, e.g. "
                              "01:00:00:00 to match a default Resolve timeline (default: 00:00:00:00).")
@@ -701,7 +705,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Wrote click track {write_click_track(args.audio, interior, args.click, **extra)}")
         if args.export_markers:
             paths = export_markers(analysis, args.export_markers, fps=args.fps, audio_path=args.audio,
-                                   resolution=args.resolution, timecode_start=args.timecode_start)
+                                   resolution=args.resolution, timecode_start=args.timecode_start,
+                                   media_paths=args.marker_paths)
             print(f"Wrote markers to {args.export_markers}: " + ", ".join(p.name for p in paths.values()))
         if args.analysis_only:
             print(f"Cuts ({len(interior)}): " + ", ".join(f"{t:.3f}" for t in interior))

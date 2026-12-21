@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import re
+import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -24,6 +26,7 @@ EDL_COLORS = {"cut": CUT_COLOR, "drop": DROP_COLOR, "downbeat": DOWNBEAT_COLOR, 
 SPAN_TYPES = ("drop", "section")  # markers with a duration
 TYPE_ORDER = {"cut": 0, "downbeat": 1, "section": 2, "drop": 3}
 FCPXML_VERSION = "1.9"
+MEDIA_PATHS = ("absolute", "relative")
 
 _TC_RE = re.compile(r"^(\d{2}):(\d{2}):(\d{2})[:;](\d{2})$")
 
@@ -163,9 +166,54 @@ def _audio_info(audio_path: str) -> tuple[int, int]:
         return 48000, 2
 
 
+def media_src(audio_path: str, fcpxml_dir: str | Path, paths: str = "absolute") -> str:
+    """``media-rep`` ``src``: absolute ``file://`` URI, or a URL relative to the FCPXML's folder.
+
+    Final Cut Pro and Resolve find ``absolute`` media without help; a
+    ``relative`` src keeps working when the export folder and the song move
+    together (Resolve may ask to relink; the markers import either way).
+    Falls back to absolute when no relative path exists (another drive).
+    """
+    if paths not in MEDIA_PATHS:
+        raise ValueError(f"paths must be one of {MEDIA_PATHS}, got {paths!r}")
+    audio = Path(audio_path).resolve()
+    if paths == "relative":
+        try:
+            rel = os.path.relpath(audio, Path(fcpxml_dir).resolve())
+        except ValueError:
+            return audio.as_uri()
+        return urllib.parse.quote(Path(rel).as_posix())
+    return audio.as_uri()
+
+
+def _merge_same_frame(markers: list[dict]) -> list[list[dict]]:
+    """Group markers by frame (in order): Resolve keeps only one marker per frame, so they become one."""
+    groups: dict[int, list[dict]] = {}
+    for m in markers:
+        groups.setdefault(m["frame"], []).append(m)
+    return list(groups.values())
+
+
+def _marker_note(m: dict) -> str | None:
+    if m["level_db"] is not None:
+        return f"level {m['level_db']:.2f} dB, bass {m['bass']:.3f}"
+    if m["type"] in SPAN_TYPES:
+        return f"{m['label']} {m['time']:.3f}-{m['time'] + m['duration']:.3f} s"
+    if m["type"] == "downbeat":
+        return "downbeat"
+    return None
+
+
 def fcpxml_tree(markers: list[dict], fps: int, tc_start: int, duration: float,
-                audio_path: str, width: int, height: int, name: str) -> ET.ElementTree:
-    """FCPXML 1.9: one audio asset-clip spanning the song, with a marker per cut, downbeat, drop and section."""
+                audio_path: str, width: int, height: int, name: str, src: str | None = None) -> ET.ElementTree:
+    """FCPXML 1.9: one audio asset-clip spanning the song, with a marker per cut, downbeat, drop and section.
+
+    Markers on the same frame (a cut on a downbeat, a section starting on a
+    cut) are written as one marker, names joined with `` / `` and notes with
+    ``; ``, the longest duration kept: DaVinci Resolve allows one marker per
+    frame and would drop the others on import. ``src`` is the media URL
+    (default: the absolute ``file://`` URI of ``audio_path``).
+    """
     total = max(1, seconds_to_frames(duration, fps))
     rate, channels = _audio_info(audio_path)
     root = ET.Element("fcpxml", version=FCPXML_VERSION)
@@ -179,7 +227,7 @@ def fcpxml_tree(markers: list[dict], fps: int, tc_start: int, duration: float,
         "hasVideo": "0", "hasAudio": "1", "audioSources": "1",
         "audioChannels": str(channels), "audioRate": str(rate),
     })
-    ET.SubElement(asset, "media-rep", kind="original-media", src=Path(audio_path).resolve().as_uri())
+    ET.SubElement(asset, "media-rep", kind="original-media", src=src or Path(audio_path).resolve().as_uri())
 
     library = ET.SubElement(root, "library")
     event = ET.SubElement(library, "event", name=name)
@@ -194,18 +242,17 @@ def fcpxml_tree(markers: list[dict], fps: int, tc_start: int, duration: float,
         "ref": "r2", "name": Path(audio_path).stem, "offset": _rational(tc_start, fps),
         "start": "0s", "duration": _rational(total, fps), "audioRole": "music",
     })
-    for m in markers:
-        if m["frame"] >= total:
+    for group in _merge_same_frame(markers):
+        frame = group[0]["frame"]
+        if frame >= total:
             continue
-        attrs = {"start": _rational(m["frame"], fps),
-                 "duration": _rational(min(m["duration_frames"], total - m["frame"]), fps),
-                 "value": m["name"]}
-        if m["level_db"] is not None:
-            attrs["note"] = f"level {m['level_db']:.2f} dB, bass {m['bass']:.3f}"
-        elif m["type"] in SPAN_TYPES:
-            attrs["note"] = f"{m['label']} {m['time']:.3f}-{m['time'] + m['duration']:.3f} s"
-        elif m["type"] == "downbeat":
-            attrs["note"] = "downbeat"
+        length = max(m["duration_frames"] for m in group)
+        attrs = {"start": _rational(frame, fps),
+                 "duration": _rational(min(length, total - frame), fps),
+                 "value": " / ".join(m["name"] for m in group)}
+        notes = [n for n in (_marker_note(m) for m in group) if n]
+        if notes:
+            attrs["note"] = "; ".join(notes)
         ET.SubElement(clip, "marker", attrs)
     ET.indent(root)
     return ET.ElementTree(root)
@@ -276,14 +323,18 @@ JSX_SCRIPT = r"""// Adds the markers from markers.json (same folder) to the acti
 
 def export_markers(
     analysis: dict, out_dir: str | Path, fps: int, audio_path: str,
-    resolution: str = "1920x1080", timecode_start: str = "00:00:00:00",
+    resolution: str = "1920x1080", timecode_start: str = "00:00:00:00", media_paths: str = "absolute",
 ) -> dict[str, Path]:
     """Write markers.csv, markers.edl, timeline.fcpxml, markers.json and import_markers.jsx.
 
     Times come from ``analysis`` (``cut_points``, optional ``downbeats``,
     ``drops``, ``sections`` and ``debug``); frames use the renderer's ``round(t * fps)`` and timecodes are
     non-drop ``HH:MM:SS:FF`` at ``fps`` offset by ``timecode_start``.
+    ``media_paths`` (``absolute``/``relative``) picks the FCPXML media URL
+    (``media_src``).
     """
+    if media_paths not in MEDIA_PATHS:
+        raise ValueError(f"media_paths must be one of {MEDIA_PATHS}, got {media_paths!r}")
     if fps <= 0:
         raise ValueError("fps must be positive")
     tc_start = parse_timecode(timecode_start, fps)
@@ -303,7 +354,7 @@ def export_markers(
     write_csv(markers, paths["csv"])
     paths["edl"].write_text(edl_text(markers, fps, name), encoding="utf-8")
     write_fcpxml(fcpxml_tree(markers, fps, tc_start, float(analysis["duration"]), audio_path,
-                             width, height, name), paths["fcpxml"])
+                             width, height, name, media_src(audio_path, out, media_paths)), paths["fcpxml"])
     payload = {
         "fps": fps, "timecode_start": timecode_start, "duration": float(analysis["duration"]),
         "audio": Path(audio_path).name,

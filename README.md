@@ -34,7 +34,9 @@ an install hint.
 
 Other useful options: `--dry-run --debug` prints the cut table without rendering. `--click clicks.wav`
 writes a click track so you can check the timing by ear. `--style fast|medium|smooth` sets how dense
-`--auto` cuts. `--save-preset FILE.yaml` saves the current tuning. Run `main.py --help` for the full list.
+`--auto` cuts. `--save-preset FILE.yaml` saves the current tuning. In Resolve, `timeline.fcpxml`
+(File > Import > Timeline) brings in the song with one marker per frame; `--marker-paths relative`
+writes the song's path relative to the export folder. Run `main.py --help` for the full list.
 
 ### `--auto` defaults
 
