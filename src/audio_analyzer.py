@@ -551,6 +551,8 @@ def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], stro
             claimed.add(i)
             c.hit_index = i
             c.hit_kind = next(k for k in hit_types if k in hits["types"][i])
+    if window >= DEFAULT_HIT_WINDOW_MS / 1000.0 - 1e-9:  # an explicitly narrower window is respected
+        _assign_lone_kicks(cands, hits, hit_types, eligible, claimed)
     _assign_roll_hits(cands, hits, hit_types, typed & strong, eligible, claimed)
     for c in cands:
         if c.reason is None and c.hit_index is None:
@@ -560,6 +562,67 @@ def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], stro
                 c.reason = "weak hit"
             else:
                 c.reason = "no hit"
+
+
+LONE_KICK_SECONDS = 0.06  # a beat with nothing in its window may take a free kick this far away
+
+
+def _neighbours(cands: list[_Candidate]) -> dict[int, tuple[float, float]]:
+    """``id`` -> times of the previous and next grid point (``-inf``/``inf`` at the ends)."""
+    grid = sorted(cands, key=lambda c: c.time)
+    out = {}
+    for k, c in enumerate(grid):
+        out[id(c)] = (grid[k - 1].time if k > 0 else -np.inf, grid[k + 1].time if k + 1 < len(grid) else np.inf)
+    return out
+
+
+def _take_fallback_hit(c: _Candidate, i: int, hits: dict, hit_types: list[str], claimed: set[int]) -> None:
+    """Give ``c`` hit ``i`` from outside its hit window; its debug label gets a ``~``."""
+    from src.drum_hits import label
+
+    claimed.add(i)
+    c.hit_index = i
+    c.hit_kind = next(k for k in hit_types if k in hits["types"][i])
+    k808 = hits.get("k808")
+    text = label(hits["types"][i])
+    if k808 is not None and k808[i] and "kick" in hits["types"][i]:
+        text = text.replace("K", "K808", 1)
+    c.hit = text + "~"
+
+
+def _assign_lone_kicks(cands: list[_Candidate], hits: dict, hit_types: list[str],
+                       eligible: dict[int, list[int]], claimed: set[int]) -> None:
+    """``--hits``: a beat with no hit at all takes a free kick up to ``LONE_KICK_SECONDS`` away.
+
+    When the beat grid lags (or leads) the kicks by a little more than the
+    hit window, every beat reads ``no hit`` although each has its kick
+    40-60 ms away. Only live beats/downbeats (not sub points) with *no*
+    eligible hit are considered, only kicks (when ``kick`` is chosen) that no
+    other point claimed, and only a kick closer to this beat than to the
+    neighbouring grid points; the closest one wins. Debug label ``K~``.
+    Used only with a hit window of at least the default 40 ms (a narrower
+    ``--snap-to-onset`` is respected).
+    """
+    if "kick" not in hit_types:
+        return
+    times = np.asarray(hits["times"], float)
+    kicks = np.array([i for i, s in enumerate(hits["types"]) if "kick" in s], dtype=int)
+    if kicks.size == 0:
+        return
+    near = _neighbours(cands)
+    waiting = [c for c in cands if c.reason is None and c.hit_index is None and not eligible[id(c)]
+               and _hit_rank(c) < 2]
+    for c in sorted(waiting, key=lambda c: (_hit_rank(c), c.time)):
+        prev, nxt = near[id(c)]
+        best = None
+        for i in kicks:
+            t, d = times[i], abs(times[i] - c.time)
+            if i in claimed or d > LONE_KICK_SECONDS + 1e-9 or not (d < t - prev and d < nxt - t):
+                continue
+            if best is None or d < abs(times[best] - c.time):
+                best = int(i)
+        if best is not None:
+            _take_fallback_hit(c, best, hits, hit_types, claimed)
 
 
 ROLL_MIN_HITS = 3  # a roll: at least this many consecutive chosen-type hits ...
@@ -607,19 +670,14 @@ def _assign_roll_hits(cands: list[_Candidate], hits: dict, hit_types: list[str],
     ``~`` (``S~``). Candidates take roll hits in ``_hit_rank`` order, then
     time.
     """
-    from src.drum_hits import label
-
     times = np.asarray(hits["times"], float)
     roll_gap = _roll_runs(times, usable)
     if not np.isfinite(roll_gap).any():
         return
-    grid = sorted(cands, key=lambda c: c.time)
-    pos = {id(c): k for k, c in enumerate(grid)}
+    near = _neighbours(cands)
     waiting = [c for c in cands if c.reason is None and c.hit_index is None and not eligible[id(c)]]
     for c in sorted(waiting, key=lambda c: (_hit_rank(c), c.time)):
-        k = pos[id(c)]
-        prev = grid[k - 1].time if k > 0 else -np.inf
-        nxt = grid[k + 1].time if k + 1 < len(grid) else np.inf
+        prev, nxt = near[id(c)]
         step = min(c.time - prev, nxt - c.time)
         best = None
         for i in np.flatnonzero(np.isfinite(roll_gap)):
@@ -630,10 +688,7 @@ def _assign_roll_hits(cands: list[_Candidate], hits: dict, hit_types: list[str],
             if d < t - prev and d < nxt - t and (best is None or d < abs(times[best] - c.time)):
                 best = int(i)
         if best is not None:
-            claimed.add(best)
-            c.hit_index = best
-            c.hit_kind = next(k for k in hit_types if k in hits["types"][best])
-            c.hit = label(hits["types"][best]) + "~"
+            _take_fallback_hit(c, best, hits, hit_types, claimed)
 
 
 def _space_hit_cuts(cands: list[_Candidate], duration: float, beat_offset: float, strengths: np.ndarray) -> None:
