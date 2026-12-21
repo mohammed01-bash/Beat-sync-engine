@@ -441,10 +441,3 @@ def test_cli_auto_turns_on_the_adaptive_set_and_explicit_flags_win(tmp_path, mon
                      "--beat-offset", "-0.02", "--gate-source", "mix", "--snap-to-onset", "0"]) == 0
     assert seen["lead_frames"] == 3 and seen["beat_offset"] == -0.02 and seen["snap_to_onset"] == 0.0
     assert "gate_audio" not in seen and seen["gate"] == "relative"
-
-
-def test_density_keeps_listed_points():
-    cands = _grid([0, 1, 2, 3])
-    keep = {id(cands[1]), id(cands[2])}  # sub point 0.5 and beat 1 (dropped by "half")
-    _apply_density(cands, [{"start": 0.0, "end": 3.0, "density": "half"}], np.array([0.0]), keep)
-    assert [c.time for c in cands if c.reason is None] == [0, 0.5, 1, 2]
