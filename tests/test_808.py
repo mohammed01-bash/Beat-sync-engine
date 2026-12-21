@@ -124,3 +124,33 @@ def test_no_808_key_means_no_808_output(tmp_path):
 def test_low_attacks_empty_input(n):
     t, s, lv = dh.low_attacks(np.zeros(n, dtype=np.float32), SR)
     assert t.size == s.size == lv.size == 0
+
+
+
+def _fake_attacks(monkeypatch, times):
+    t = np.asarray(times, float)
+    monkeypatch.setattr(dh, "low_attacks", lambda y, sr: (t, np.ones(t.size), np.zeros(t.size)))
+
+
+def _kick_times(hits):
+    return [round(float(t), 3) for t, s in zip(hits["times"], hits["types"]) if "kick" in s]
+
+
+def test_one_swelling_808_note_is_one_kick(monkeypatch):
+    """A second low attack 55-80 ms after the first is the same 808 note swelling again, not a second kick."""
+    drums, bass = _stems(bass_times=(0.5, 1.5, 2.5, 3.5))
+    _fake_attacks(monkeypatch, [0.5, 0.56, 1.5, 1.578, 2.5, 3.5, 3.555])
+    hits = dh.classify(drums, SR, bass)
+    kicks = _kick_times(hits)
+    for t in (0.5, 1.5, 2.5, 3.5):
+        assert min(abs(k - t) for k in kicks) < 0.005
+    for t in (0.56, 1.578, 3.555):  # the swell of the same note
+        assert min(abs(k - t) for k in kicks) > 0.04
+
+
+def test_808_notes_a_16th_apart_stay_two_kicks(monkeypatch):
+    drums, bass = _stems(bass_times=(0.5, 1.5))
+    _fake_attacks(monkeypatch, [0.5, 0.6, 1.5, 1.7])  # 100 ms apart: two notes
+    kicks = _kick_times(dh.classify(drums, SR, bass))
+    for t in (0.5, 0.6, 1.5, 1.7):
+        assert min(abs(k - t) for k in kicks) < 0.005

@@ -176,6 +176,7 @@ LOW_REL_DB = 12.0  # ... to within this of that low band's loud level (P95 over 
 REAL_KICK_DB = 12.0  # a drums-stem kick is real when its low band is within this of the bass stem's and the low end's
 AUDIBLE_DB = 24.0  # the bass stem takes part only when its low band is within this of the drums stem's
 AFTER_KICK_SECONDS = 0.12  # bass rising this soon after a real kick is that kick's layer or sidechain swell
+SAME_808_SECONDS = 0.09  # a low attack this soon after the previous one is the same 808 note swelling again
 
 
 def _low_db(y: np.ndarray, sr: int) -> np.ndarray:
@@ -240,6 +241,9 @@ def add_808(hits: dict, feats: dict, y_drums: np.ndarray, y_bass: np.ndarray, sr
       back after a sidechained kick) is an 808 kick: merged into the nearest
       drums-stem onset within +/-``MERGE_SECONDS`` (one hit; ``kick`` and
       ``k808`` added there) or added as a new onset.
+      An attack less than ``SAME_808_SECONDS`` after the previous attack
+      (the one that started the note) is the same 808 note swelling in two
+      steps, not a new kick.
 
     A real drums-stem kick always wins. Returns ``hits`` itself when nothing
     changed, so songs with real kicks and no 808 keep their exact result.
@@ -266,7 +270,11 @@ def add_808(hits: dict, feats: dict, y_drums: np.ndarray, y_bass: np.ndarray, sr
     k808 = np.zeros(times.size, dtype=bool)
     kick_level = np.asarray(hits["type_strength"]["kick"], float).copy()
     added = []
+    anchor = -np.inf
     for t, st, lv in zip(a_times, a_strengths, a_level):
+        if t - anchor < SAME_808_SECONDS - 1e-9:  # the same note: its low end swells in two steps
+            continue
+        anchor = t
         if real_t.size and np.any((real_t >= t - AFTER_KICK_SECONDS - 1e-9) & (real_t <= t + MERGE_SECONDS + 1e-9)):
             continue
         near = np.flatnonzero(np.abs(times - t) <= MERGE_SECONDS + 1e-9)
