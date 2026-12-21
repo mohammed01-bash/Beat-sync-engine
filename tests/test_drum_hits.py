@@ -468,3 +468,40 @@ def test_density_keeps_points_with_their_own_chosen_hit(tmp_path):
     assert reasons[1.75] == "density"
     without = analyze_beats(_song(tmp_path), beats=_beats(grid), density=half, debug=True)
     assert {round(row["time"], 3): row["reason"] for row in without["debug"]}[0.75] == "density"
+
+
+# ---- fast rolls between grid points ---------------------------------------------------------------------
+
+def test_roll_runs_need_regular_consecutive_hits():
+    from src.audio_analyzer import _roll_runs
+
+    t = np.array([0.0, 0.15, 0.30, 0.45, 1.2, 1.5, 1.6, 2.4])
+    usable = np.ones(t.size, bool)
+    gaps = _roll_runs(t, usable)
+    assert np.allclose(gaps[:4], 0.15) and np.isinf(gaps[4:]).all()
+    usable[1] = False  # 0.0, 0.30, 0.45: gaps 0.30 and 0.15 are not regular
+    assert np.isinf(_roll_runs(t, usable)).all()
+
+
+def test_triplet_roll_between_grid_points_gets_cuts(tmp_path):
+    """Snares every beat/6 against a beat/4 grid: the sub points with nothing in their window take roll hits."""
+    beats = [0.5, 1.4, 2.3]  # 0.9 s beats, sub points every 0.225 s
+    roll = [0.5 + k * 0.15 for k in range(13)]  # triplet 16ths over both beats
+    hits = _hits(roll, [{"snare"}] * len(roll))
+    r = analyze_beats(_song(tmp_path), beats=_beats(beats), subdivide=4, drum_hits=hits,
+                      hit_types=["kick", "snare"], debug=True)
+    rows = {round(row["time"], 3): row for row in r["debug"] if row["kept"]}
+    # every grid point cuts; the four in the gaps of the roll cut on a roll hit and say so
+    assert len(_interior(r)) == 9 and len(set(_interior(r))) == 9
+    assert sorted(row["hit"] for row in rows.values()).count("S~") == 4
+    assert set(_interior(r)) <= {round(t, 6) for t in roll}
+
+
+def test_slow_or_irregular_hits_off_the_grid_stay_no_hit(tmp_path):
+    beats = [0.5, 1.4, 2.3]
+    # off-grid snares 0.3 s apart: slower than the 0.225 s grid step, not a fast roll
+    hits = _hits([0.5, 0.8, 1.1, 1.4, 1.7, 2.0, 2.3], [{"snare"}] * 7)
+    r = analyze_beats(_song(tmp_path), beats=_beats(beats), subdivide=4, drum_hits=hits,
+                      hit_types=["snare"], debug=True)
+    assert all("~" not in (row.get("hit") or "") for row in r["debug"])
+

@@ -551,6 +551,7 @@ def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], stro
             claimed.add(i)
             c.hit_index = i
             c.hit_kind = next(k for k in hit_types if k in hits["types"][i])
+    _assign_roll_hits(cands, hits, hit_types, typed & strong, eligible, claimed)
     for c in cands:
         if c.reason is None and c.hit_index is None:
             if eligible[id(c)]:
@@ -559,6 +560,80 @@ def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], stro
                 c.reason = "weak hit"
             else:
                 c.reason = "no hit"
+
+
+ROLL_MIN_HITS = 3  # a roll: at least this many consecutive chosen-type hits ...
+ROLL_REGULARITY = 1.3  # ... whose gaps differ by at most this factor (longest / shortest) ...
+ROLL_GRID_FRACTION = 0.9  # ... and are shorter than this fraction of the grid step at the point
+
+
+def _roll_runs(times: np.ndarray, usable: np.ndarray) -> np.ndarray:
+    """Per hit, the gap of the regular run of ``usable`` hits it belongs to (``inf`` when none).
+
+    A run is ``ROLL_MIN_HITS`` or more consecutive usable hits (in time
+    order, other onsets ignored) whose gaps stay within ``ROLL_REGULARITY``
+    of each other; the value is the run's median gap.
+    """
+    idx = np.flatnonzero(usable)
+    out = np.full(times.size, np.inf)
+    if idx.size < ROLL_MIN_HITS:
+        return out
+    gaps = np.diff(times[idx])
+    start = 0
+    while start < gaps.size:
+        end = start + 1  # gaps[start:end] is the run's gaps
+        while end < gaps.size and max(gaps[start:end + 1]) <= ROLL_REGULARITY * min(gaps[start:end + 1]):
+            end += 1
+        if end - start + 1 >= ROLL_MIN_HITS:
+            g = float(np.median(gaps[start:end]))
+            out[idx[start:end + 1]] = np.minimum(out[idx[start:end + 1]], g)
+            start = end
+        else:
+            start += 1
+    return out
+
+
+def _assign_roll_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], usable: np.ndarray,
+                      eligible: dict[int, list[int]], claimed: set[int]) -> None:
+    """``--hits``: grid points with no hit at all take a free hit of a roll faster than the grid.
+
+    A fast roll (e.g. triplet snares against a 16th grid) puts its hits
+    between grid points, outside every point's hit window, so the roll had
+    no cuts ("no hit"). Only a live candidate with *no* eligible hit is
+    considered: it takes the closest unclaimed ``usable`` hit that lies
+    closer to it than to its neighbouring grid points and belongs to a
+    regular run (``_roll_runs``) whose gap is shorter than
+    ``ROLL_GRID_FRACTION`` x the grid step there. Its debug label gets a
+    ``~`` (``S~``). Candidates take roll hits in ``_hit_rank`` order, then
+    time.
+    """
+    from src.drum_hits import label
+
+    times = np.asarray(hits["times"], float)
+    roll_gap = _roll_runs(times, usable)
+    if not np.isfinite(roll_gap).any():
+        return
+    grid = sorted(cands, key=lambda c: c.time)
+    pos = {id(c): k for k, c in enumerate(grid)}
+    waiting = [c for c in cands if c.reason is None and c.hit_index is None and not eligible[id(c)]]
+    for c in sorted(waiting, key=lambda c: (_hit_rank(c), c.time)):
+        k = pos[id(c)]
+        prev = grid[k - 1].time if k > 0 else -np.inf
+        nxt = grid[k + 1].time if k + 1 < len(grid) else np.inf
+        step = min(c.time - prev, nxt - c.time)
+        best = None
+        for i in np.flatnonzero(np.isfinite(roll_gap)):
+            t = times[i]
+            if i in claimed or not (prev < t < nxt) or roll_gap[i] >= ROLL_GRID_FRACTION * step:
+                continue
+            d = abs(t - c.time)
+            if d < t - prev and d < nxt - t and (best is None or d < abs(times[best] - c.time)):
+                best = int(i)
+        if best is not None:
+            claimed.add(best)
+            c.hit_index = best
+            c.hit_kind = next(k for k in hit_types if k in hits["types"][best])
+            c.hit = label(hits["types"][best]) + "~"
 
 
 def _space_hit_cuts(cands: list[_Candidate], duration: float, beat_offset: float, strengths: np.ndarray) -> None:
