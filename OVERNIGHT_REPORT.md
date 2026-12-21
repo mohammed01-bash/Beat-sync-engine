@@ -1,34 +1,31 @@
 # Overnight Report: cut-placement fixes
 
-Branch `overnight-fixes` (from `main`, not pushed). One commit per task:
+Branch `overnight-fixes` (from `main`, not pushed).
 
-| Task | Commit |
-|------|--------|
-| 1 Density drops real hits | `dcd46e1` --hits: density never drops a point that has its own chosen-type hit |
-| 2 Fast soft rolls | `c07be71` --hits: grid points with no hit take a free hit of a fast regular roll |
-| 3 Deathwish lone kicks | `cda2929` --hits: a beat with no hit takes a lone free kick up to 60 ms away |
-| 4 stillloveyou | `9f6355b` 808 kicks: a second low attack < 90 ms into a note is the same note |
-| 5 FCPXML / Resolve | `9f95689` merge same-frame markers, `--marker-paths absolute\|relative` |
+| Task | Commit | Status |
+|------|--------|--------|
+| 1 Density drops real hits | `dcd46e1` | **reverted** in `1272af3` |
+| 2 Fast soft rolls | `c07be71` --hits: grid points with no hit take a free hit of a fast regular roll | kept |
+| 3 Deathwish lone kicks | `cda2929` | **reverted** in `f9b4916` |
+| 4 stillloveyou | `9f6355b` 808 kicks: a second low attack < 90 ms into a note is the same note | kept |
+| 5 FCPXML / Resolve | `9f95689` merge same-frame markers, `--marker-paths absolute\|relative` | kept |
 
-**Hard rules, checked after every fix**
-- Beat detection is untouched: no change to the trackers, the beat/downbeat grid, `--subdivide` or the density plan. Every change is in which drum hit a grid point may take (`_assign_hits` and `_apply_density` in `src/audio_analyzer.py`). Task 4 changes 808 *hit* classification in `src/drum_hits.add_808`, not the beat grid.
-- `presets/thug_perfect.yaml`, `daynight_perfect.yaml`, `why20sec_perfect.yaml` (and plain `--auto` on thug/daynight): full `--dry-run --debug` output is **byte-identical** to `main`, compared after each fix. `tests/test_baselines.py` and `tests/test_perfect_preset_regression.py` also pass.
-- No cut is removed by grid steps, min-interval or spacing. The fixes only add cuts, apart from task 4, which removes cuts that sat 50-75 ms after another cut on the *same* 808 note.
-- Tests: **612 passed** (598 at the start, 14 new). Every fix has tests that fail without it.
+Fixes 1 and 3 were reverted on request: against `main`, the branch now only changes cuts through the roll fix and the 808-double fix.
 
-How I checked: dry runs (`--auto --dry-run --debug`) of all 29 songs in `input/` plus the 3 perfect presets, run before and after every fix and diffed line by line, plus `tools/compare_cuts.py`-style per-hit inspection of the drums stem.
+**Hard rules**
+- Beat detection is untouched: no change to the trackers, the beat/downbeat grid, `--subdivide` or the density plan. The roll fix changes which drum hit a grid point may take (`_assign_hits` in `src/audio_analyzer.py`); the 808 fix changes 808 *hit* classification in `src/drum_hits.add_808`.
+- `presets/thug_perfect.yaml`, `daynight_perfect.yaml`, `why20sec_perfect.yaml` (and plain `--auto` on thug/daynight): full `--dry-run --debug` output is **byte-identical** to `main`, rechecked after the reverts.
+- No cut is removed by grid steps, min-interval or spacing. The roll fix only adds cuts; the 808 fix removes cuts that sat less than 90 ms after another cut on the *same* 808 note.
+- Tests: **606 passed** (598 on `main`, 8 new for the kept fixes).
+
+How I checked: dry runs (`--auto --dry-run --debug`) of all 29 songs in `input/` plus the 3 perfect presets, on `main` and on the branch, diffed grid point by grid point.
+
+## Reverted
+
+- **1. Density drops real typed hits:** with `--hits`, density never dropped a point that had its own kick/snare. It added 70 cuts across 10 songs (ICEGERGERT intro kicks, pursuit snares, Deathwish/nyha intro 808s). Reverted, so quiet sections are thinned by `--density auto` exactly as on `main`. Holla and missing were never affected (single density section, no `no (density)` rows).
+- **3. Deathwish lone kicks:** a beat with no hit took a free kick 40-60 ms away (`K~`). It added 34 cuts (Deathwish 18, kaw 6, REMIX1MIN 5, REMIX30 3, Don't Like 1) and, in kaw, made min-interval drop one K808 cut at 28.973. Reverted, so Deathwish's post-drop beats (kicks 41-56 ms before the beat) are `no hit` again, as on `main`.
 
 ---
-
-## 1. Density filter dropped real typed hits
-
-**Cause:** `--density auto` runs before `--hits`. In `low` sections it removes every sub point (and every 2nd beat in `half`), even ones carrying a kick/snare. ICEGERGERT's intro has its syncopated kick on the `+3` 16th, and all six were dropped as `no (density)`.
-
-**Fix:** with `--hits`, a grid point that has its own chosen-type hit within the hit window is never dropped for density. Eligibility is the same as in the hit assignment, so sub points still need a hit above `--hit-strength-percentile`. Hat-only points are still thinned. Density still thins every other point.
-
-**Results:** ICEGERGERT +6 (all `K+H` on the intro's `+3` kicks), pursuit +12 (snares on beats dropped by `half`), Deathwish +16 and nyha +21 (intro K808s), still_feel +5, jessie +2, jesss1min +4, melisse/Onemorehour +1 each.
-
-**Holla and missing:** with the current code neither song has any `no (density)` row. Each is detected as a single section, so density keeps every point. Their intro `no hit` rows have no drums-stem onset at all (level -40 to -59 dB). A scan of each song's kick/snare hits finds every one cut, except Holla's hit at 0.003 s, which is before the first beat. Whatever you saw there came from an earlier run or code version; both songs are unchanged by this branch.
 
 ## 2. Fast soft rolls missed (Don't Like 1.6-3.7 s)
 
@@ -41,19 +38,7 @@ How I checked: dry runs (`--auto --dry-run --debug`) of all 29 songs in `input/`
 
 These cuts snap to the hit as usual, and the debug label gets a `~` (`S~`).
 
-**Results:** Don't Like 26 → 30. All four reported points now cut on roll snares (2.232, 2.534, 2.990, 3.593 hit times). Why20sec +1 (`S~` at 20.33). No other song was affected.
-
-## 3. Deathwish post-drop lone kicks
-
-**Cause:** from 17.26 s on, every beat has its kick 41-56 ms *before* it, so every beat said `no hit`. The Beat This! grid consistently lags the kicks.
-
-**Fix (`_assign_lone_kicks`, targeted, not a `--snap-to-onset` change):**
-- It applies only to a beat or downbeat (not a sub point) that has no eligible hit at all.
-- Such a beat may take a kick that no other point claimed, up to 60 ms away, provided the kick is closer to it than to its neighbouring grid points.
-- The label is `K~`.
-- It only runs with a hit window of at least the default 40 ms; an explicitly narrower `--snap-to-onset` is respected.
-
-**Results:** Deathwish 62 → 80, with all 18 new cuts on post-drop beats. kaw +5, REMIX1MIN +5, REMIX30 +3, Don't Like +1, all kicks or K+S 40-60 ms off their beat. In kaw, one new beat K+S outranked a weaker K808 on the preceding 16th under the existing min-interval rule.
+**Results:** Don't Like 26 → 30. All four reported points now cut on roll snares (2.232, 2.534, 2.990, 3.593 hit times). Why20sec 57 → 58 (`S~` at 20.33). No other song was affected.
 
 ## 4. stillloveyou: cuts not in rhythm after the 808 fix
 
@@ -70,8 +55,9 @@ Findings:
 **Fix:** in `add_808`, a low attack less than 90 ms after the attack that started the previous note is the same note and is skipped. 90 ms keeps real 808 notes a 16th apart up to ~166 BPM.
 
 **Results:**
-- stillloveyou 37 → 34: the three stutter cuts are gone. The remaining close pair, 16.707/16.768, is two real drums-stem kicks (a flam).
-- Other songs: nyha and Why20sec cuts move 30-50 ms earlier, onto the note's first attack. jessie and jesss1min each lose one swell-only cut.
+- stillloveyou 34 → 31: the three stutter cuts (17.496, 25.696, 26.866) are gone. The remaining close pair, 16.707/16.768, is two real drums-stem kicks (a flam).
+- nyha: same 45 cuts; 8.275 → 8.243 and 8.777 → 8.745 move onto the note's first attack. Why20sec: 0.708 → 0.659, same reason.
+- jessie, jesss1min, daynight1min, IVOXYGEN20, kaw, pursuit, REMIX1MIN, REMIX30: identical cut lists, only labels of dropped grid points change.
 - Songs with no 808 changes (thug, daynight) still get the untouched drums-only result.
 
 ## 5. FCPXML for DaVinci Resolve 20
@@ -93,54 +79,31 @@ Findings:
 
 ## Cut counts per song (`--auto`, dry run)
 
-| 4raws20 | 18 | 18 | 18 | 18 |
-| addiction20 | 29 | 29 | 29 | 29 |
-| champagne20 | 25 | 25 | 25 | 25 |
-| DarkFanYe20 | 47 | 47 | 47 | 47 |
-| daynight1min | 119 | 119 | 119 | 119 |
-| daynight | 48 | 48 | 48 | 48 |
-| Deathwish20 | 46 | 62 | 80 | 80 |
-| DEVILlie20 | 55 | 55 | 55 | 55 |
-| Don_t Like20 | 26 | 30 | 31 | 31 |
-| Dracula20 | 46 | 46 | 46 | 46 |
-| Holla20sec | 18 | 18 | 18 | 18 |
-| ICEGERGERT30 | 46 | 52 | 52 | 52 |
-| IVOXYGEN20 | 32 | 32 | 32 | 32 |
-| jessie | 36 | 38 | 38 | 37 |
-| jesss1min | 103 | 107 | 107 | 106 |
-| kaw | 92 | 92 | 97 | 97 |
-| melisse20 | 42 | 43 | 43 | 43 |
-| missing20 | 46 | 46 | 46 | 46 |
-| nyha20 | 45 | 66 | 66 | 66 |
-| Onemorehour25 | 41 | 42 | 42 | 42 |
-| P_daynight | 48 | 48 | 48 | 48 |
-| P_thug | 53 | 53 | 53 | 53 |
-| pursuit | 74 | 86 | 86 | 86 |
-| P_why20sec | 47 | 47 | 47 | 47 |
-| REMIX1MIN | 116 | 116 | 121 | 121 |
-| REMIX30 | 62 | 62 | 65 | 65 |
-| Sleepwalker20 | 39 | 39 | 39 | 39 |
-| still_feel | 34 | 39 | 39 | 39 |
-| stillloveyou | 34 | 37 | 37 | 34 |
-| thug | 53 | 53 | 53 | 53 |
-| wherewereyou20 | 41 | 41 | 41 | 41 |
-| Why20sec | 57 | 58 | 58 | 58 |
+| Song | main | branch | Change |
+|------|------|--------|--------|
+| Don't Like20 | 26 | 30 | +4 roll `S~` (2.165, 2.467, 2.923, 3.527) |
+| stillloveyou | 34 | 31 | −3 808 doubles (17.496, 25.696, 26.866) |
+| Why20sec | 57 | 58 | +1 roll `S~` (20.329); 808 cut 0.708 → 0.659 |
+| nyha20 | 45 | 45 | 808 cuts 8.275 → 8.243, 8.777 → 8.745 |
 
-`P_*` = the perfect presets (byte-identical). daynight1min and IVOXYGEN20 have identical cut lists; only their debug labels changed.
+Every other song (25 songs plus the 3 `P_*` presets) has the same cut list as `main`. daynight1min, IVOXYGEN20, jessie, jesss1min, kaw, pursuit, REMIX1MIN and REMIX30 differ only in debug labels or gaps of dropped grid points.
 
-**Uncut kick/snare hits** (drums-stem K/S hits with no cut within 70 ms, current classifier): Deathwish 44 → 10, nyha 23 → 1, ICEGERGERT 7 → 1, Don't Like 11 → 6, stillloveyou 9 → 6, Onemorehour 6 → 5, Holla 1 → 1, missing 0 → 0.
+**Uncut kick/snare hits** (drums-stem K/S hits with no cut within 70 ms, current classifier): Don't Like 11 → 7; Deathwish 44, nyha 23, ICEGERGERT 7, stillloveyou 9, Onemorehour 6, Holla 1, missing 0 (unchanged).
 
-**Eval** (`eval/run_eval.py`, Why20sec, a machine-made `baseline, needs manual review` annotation): `preset-why20sec` stays 1.000. `auto-medium` drops 0.598 → 0.574 and `auto-smooth` 0.452 → 0.409. That annotation is the preset's own output, so this only measures agreement with it. The difference comes from the new roll cut at 20.33 s and the 808 cut moving 49 ms earlier, onto the note's first attack.
+**Eval** (`eval/run_eval.py`, Why20sec, a machine-made `baseline, needs manual review` annotation): `preset-why20sec` stays 1.000. `auto-medium` 0.598 → 0.574, `auto-smooth` 0.452 → 0.409. That annotation is the preset's own output, so this only measures agreement with it. The difference comes from the roll cut at 20.33 s and the 808 cut moving 49 ms earlier onto the note's first attack.
 
 ## Previews
 
-`output/overnight/<song>.mp4` (`--auto --preview`, clips from `input/`) with the run's `--debug` log as `<song>_debug.txt`, for the 15 songs whose cuts changed.
+`output/overnight/<song>.mp4` (`--auto --preview`, clips from `input/`) with the run's `--debug` log as `<song>_debug.txt`.
 
-All 15 rendered without errors (Deathwish20, Don_t_Like20, ICEGERGERT30, jessie, jesss1min, kaw, melisse20, nyha20, Onemorehour25, pursuit, REMIX1MIN, REMIX30, still_feel, stillloveyou, Why20sec). Every render has the same number of segments as its dry run. `tools/check_cut_timing.py` on Deathwish20 matched 80/80 cuts and on Don_t_Like20 31/31 cuts, all within 1 frame, with no unexpected cuts.
+Re-rendered after the reverts: Deathwish20, Don_t_Like20, ICEGERGERT30, jessie, kaw, nyha20, still_feel, stillloveyou. All exit 0, and each render's cuts match its dry run.
+
+Not re-rendered: jesss1min, melisse20, Onemorehour25, pursuit, REMIX1MIN, REMIX30, Why20sec still show the earlier code, including the reverted fixes.
 
 ## Not fixed, and why
 
 - **stillloveyou's beat grid** (no beats before 6.8 s, tempo jump, spurious short beats): beat detection is off-limits. Hits in 0-6.8 s get no cut because there is no grid point there.
-- **Don't Like: the other roll hits:** a triplet roll has 6 hits per beat but the grid has 4 points, so 6 roll hits in the song stay uncut. Adding cuts with no grid point would break "one grid point, one cut".
+- **Don't Like: the other roll hits:** a triplet roll has 6 hits per beat but the grid has 4 points, so 7 kick/snare hits in the song stay uncut. Adding cuts with no grid point would break "one grid point, one cut".
 - **Melodic 808 lines:** no rule I found tells a new 808 note from a pitch change; only the double-trigger was fixable.
+- **Quiet-intro hits and Deathwish's lagging grid:** back to `main` behaviour after the reverts of fixes 1 and 3.
 - **Resolve 20 import itself:** verified against the DTD, not in the application.
