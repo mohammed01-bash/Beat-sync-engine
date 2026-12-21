@@ -409,15 +409,20 @@ def _relative_gate(cands: list[_Candidate], percentile: float,
     return out
 
 
-def _apply_density(cands: list[_Candidate], sections: list[dict], downbeats: np.ndarray) -> None:
+def _apply_density(cands: list[_Candidate], sections: list[dict], downbeats: np.ndarray,
+                   keep: set[int] | None = None) -> None:
     """``--density auto``: drop grid points a section's density does not use (reason ``density``).
 
     ``sections`` are ``{"start", "end", "density"}`` with density ``sub``
     (beats and inserted points), ``beats`` (beats only) or ``half`` (every
     2nd beat, phased so downbeats stay). A point belongs to the section
     containing its detection time (the last section also owns its end);
-    points outside every section keep all points.
+    points outside every section keep all points. Candidates whose ``id`` is
+    in ``keep`` (with ``--hits``: points that have their own chosen-type hit,
+    see ``_typed_hit_points``) are never dropped: density thins the grid, it
+    must not remove a real drum hit in a quiet section.
     """
+    keep = keep or set()
     if not sections:
         return
     mains = sorted((c for c in cands if c.sub == 0), key=lambda c: c.time)
@@ -430,7 +435,7 @@ def _apply_density(cands: list[_Candidate], sections: list[dict], downbeats: np.
     index = {id(c): i for i, c in enumerate(mains)}
     last = sections[-1]
     for c in cands:
-        if c.reason:
+        if c.reason or id(c) in keep:
             continue
         sec = next((s for s in sections if s["start"] <= c.time < s["end"]), None)
         if sec is None and c.time == last["end"]:
@@ -440,6 +445,23 @@ def _apply_density(cands: list[_Candidate], sections: list[dict], downbeats: np.
             c.reason = "density"
         elif c.sub == 0 and density == "half" and index[id(c)] % 2 != phase:
             c.reason = "density"
+
+
+def _typed_hit_points(cands: list[_Candidate], hits: dict, hit_types: list[str], strong: np.ndarray,
+                      window: float) -> set[int]:
+    """``id``s of candidates with a chosen-type hit within ``+/-window`` that ``_assign_hits`` could take.
+
+    Same eligibility as ``_assign_hits``: inserted sub points need a hit that
+    passes its type's strength percentile (``strong``), beats take any.
+    """
+    times = np.asarray(hits["times"], float)
+    typed = np.array([any(k in s for k in hit_types) for s in hits["types"]], dtype=bool)
+    out = set()
+    for c in cands:
+        near = np.flatnonzero(np.abs(times - c.time) <= window + 1e-9)
+        if any(typed[i] and (strong[i] or c.sub == 0) for i in near):
+            out.add(id(c))
+    return out
 
 
 def _lead_cuts(cands: list[_Candidate], duration: float, lead_frames: int, fps: float) -> list[float]:
@@ -1134,7 +1156,14 @@ def analyze_beats(
             if subdivide > 1:
                 extra["subdivide"] = subdivide
             if density is not None:
-                _apply_density(cands, density, downbeat_times)
+                keep = None
+                if hit_types and drum_hits is not None:
+                    from src.drum_hits import chosen_hits
+
+                    keep = _typed_hit_points(cands, drum_hits, list(hit_types),
+                                             chosen_hits(drum_hits, list(hit_types), hit_percentiles),
+                                             hit_window_ms / 1000.0)
+                _apply_density(cands, density, downbeat_times, keep)
                 extra["density"] = [dict(s) for s in density]
             # Level gate only when passed explicitly; ``None`` keeps every beat.
             _gate(cands, min_energy, 0.0, min_level_db)

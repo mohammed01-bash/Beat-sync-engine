@@ -450,3 +450,21 @@ def test_click_kinds_length_must_match(tmp_path):
     sf.write(str(song), np.zeros(SR, np.float32), SR)
     with pytest.raises(ValueError):
         write_click_track(str(song), [0.5], str(tmp_path / "c.wav"), kinds=["kick", "snare"])
+
+
+# ---- density never drops a typed hit --------------------------------------------------------------------
+
+def test_density_keeps_points_with_their_own_chosen_hit(tmp_path):
+    """A quiet section's density thins the grid but never removes a kick/snare on a sub point or half-dropped beat."""
+    grid = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+    hits = _hits([0.5, 0.76, 1.01, 1.74, 2.26, 2.5], [{"kick"}, {"kick"}, {"snare"}, {"hat"}, {"kick", "hat"}, {"kick"}])
+    half = [{"start": 0.0, "end": 3.5, "density": "half"}]
+    r = analyze_beats(_song(tmp_path), beats=_beats(grid), density=half, drum_hits=hits,
+                      hit_types=["kick", "snare"], debug=True)
+    # +1 of 0.5 (kick at 0.76), the half-dropped beat 1.0 (snare) and +1 of 2.0 (kick at 2.26) stay;
+    # the hat-only sub point 1.75 is still thinned out by density.
+    assert _interior(r) == [0.5, 0.76, 1.01, 2.26, 2.5]
+    reasons = {round(row["time"], 3): row["reason"] for row in r["debug"]}
+    assert reasons[1.75] == "density"
+    without = analyze_beats(_song(tmp_path), beats=_beats(grid), density=half, debug=True)
+    assert {round(row["time"], 3): row["reason"] for row in without["debug"]}[0.75] == "density"
