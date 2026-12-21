@@ -1,155 +1,146 @@
-# Overnight Report: Roadmap Steps 1-4
+# Overnight Report: cut-placement fixes
 
-Branch: `overnight/roadmap-1-4` (pushed after each step; `main` untouched, no force-push, no history rewrite).
+Branch `overnight-fixes` (from `main`, not pushed). One commit per task:
 
-| Step | Commit |
+| Task | Commit |
 |------|--------|
-| 1 Presets | `Add --preset/--save-preset YAML presets and presets/why20sec.yaml` |
-| 2 Faster workflow | `Add proxy cache (--no-cache, --cache-dir) and --click cut-click track` |
-| 3 Clip continuity | `Clip continuity by default with --min-clip-remain; --restart-clips for previous behavior` |
-| 4 Editor export | `Add --export-markers (CSV, EDL, FCPXML 1.9, JSON + After Effects script) and --timecode-start` |
+| 1 Density drops real hits | `dcd46e1` --hits: density never drops a point that has its own chosen-type hit |
+| 2 Fast soft rolls | `c07be71` --hits: grid points with no hit take a free hit of a fast regular roll |
+| 3 Deathwish lone kicks | `cda2929` --hits: a beat with no hit takes a lone free kick up to 60 ms away |
+| 4 stillloveyou | `9f6355b` 808 kicks: a second low attack < 90 ms into a note is the same note |
+| 5 FCPXML / Resolve | `9f95689` merge same-frame markers, `--marker-paths absolute\|relative` |
 
-**Tests: 242 passed** (`.venv/bin/pytest -q`). There were 133 at the start, so 109 are new. All existing flags and defaults still work. The only change to existing tests is in `tests/test_video_builder.py`: those tests now pass `restart_clips=True`, because they pin the previous clip-planning behavior, which is still available (see step 3).
+**Hard rules, checked after every fix**
+- Beat detection is untouched: no change to the trackers, the beat/downbeat grid, `--subdivide` or the density plan. Every change is in which drum hit a grid point may take (`_assign_hits` and `_apply_density` in `src/audio_analyzer.py`). Task 4 changes 808 *hit* classification in `src/drum_hits.add_808`, not the beat grid.
+- `presets/thug_perfect.yaml`, `daynight_perfect.yaml`, `why20sec_perfect.yaml` (and plain `--auto` on thug/daynight): full `--dry-run --debug` output is **byte-identical** to `main`, compared after each fix. `tests/test_baselines.py` and `tests/test_perfect_preset_regression.py` also pass.
+- No cut is removed by grid steps, min-interval or spacing. The fixes only add cuts, apart from task 4, which removes cuts that sat 50-75 ms after another cut on the *same* 808 note.
+- Tests: **612 passed** (598 at the start, 14 new). Every fix has tests that fail without it.
 
-No full videos were rendered. Checks used pytest, `--dry-run`, `--click`, `--export-markers` on `input/Why20sec.mp3`, and tiny synthetic clips/audio (1-2 s, 320x240 to 854x480) generated inside the tests.
-
----
-
-## Step 1: Presets
-
-**What was done**
-- `--preset FILE.yaml` loads any CLI option from a YAML mapping.
-- `--save-preset FILE.yaml` writes the current options.
-- Added `presets/why20sec.yaml`: `mode: beats`, `start-bpm: 175`, `min-level-db: -12.7`, `beat-offset: -0.06`, `seed: 42`.
-
-**Design decisions**
-- Preset values are applied as argparse defaults (`parser.set_defaults`). Any flag you type explicitly therefore beats the preset, wherever it appears on the command line. `--min-interval 0` always wins.
-- Keys are flag names without `--` (`start-bpm`). `--start-bpm` and `start_bpm` are accepted too.
-- Preset values are converted and validated exactly like typed values: types, choices and range checks such as `min-energy` 0-1. Unknown keys, bad YAML, a non-mapping file and nested `preset:` all produce a clear error.
-- All boolean flags (`--shuffle`, `--debug`, `--dry-run`, `--preview`, `--snares`) now also have a `--no-…` form. Without it, a preset that sets `shuffle: true` could not be switched off from the CLI. The plain flags behave exactly as before.
-- `--save-preset` saves only tuning options, in flag order, and leaves out unset (`null`) values. It skips per-run options (`audio`, `clips-dir`, `output`, `dry-run`, `click`, `export-markers`) so one preset can be reused across songs.
-  - Without `--audio`, it saves and exits.
-  - With `--audio`, it saves and the run continues.
-- A preset *may* still contain `audio`, `clips-dir` or `output`. Relative paths are resolved from the working directory.
-- New dependency: **PyYAML** (installed into `.venv` with pip, no sudo; listed in `spec.md` Tech Stack). The repo has no requirements file, so the next fresh setup needs `.venv/bin/pip install pyyaml`.
-
-**Known limitation:** there is no CLI way to *unset* a value-type option that a preset sets (for example, to remove `seed: 42` and get an unseeded, unshuffled order). Use another preset, or `--save-preset` a copy and edit it.
-
-## Step 2: Faster workflow
-
-### a) Proxy cache
-- Before rendering, each source clip is transcoded once into `.cache/proxies/` at the output size and fps (854x480 / 480x854 with `--preview`). Segments are then cut from the proxies.
-- `--no-cache` restores direct-from-source rendering.
-- `--cache-dir` changes the folder (added because it was cheap).
-- `.cache/` is git-ignored.
-- **Reuse rule:** the proxy is reused only while the source's size *and* mtime match the stamp saved next to it (`<proxy>.json`). If either changes, the proxy is re-encoded in place.
-- **File naming:** the name includes the stem, format, fps, full/preview and a hash of the absolute path plus format. Changing the resolution or fps, or using the same file name in another folder, gives a separate proxy.
-- **Encode settings:** video only, `yuv420p`, x264 `veryfast` at CRF 16 (near-transparent), with a one-second GOP so segment seeks are fast and frame-accurate. Previews use `ultrafast` at CRF 23.
-- **Same look as before:** proxies use the same center-crop filter and metadata stripping as the segments.
-- **Interrupted encodes:** each encode is written to `*.partial.mp4` and renamed when done, so an interrupted encode is never reused.
-- **Library default:** `build_video(cache_dir=None)` still renders straight from the sources. The CLI turns the cache on by default (`.cache/proxies`). Tests always use a `tmp_path` cache.
-- **Trade-off:** full-quality renders now encode twice (proxy at CRF 16, then segments at CRF 20). The quality loss should be negligible. Use `--no-cache` if you want the old single encode.
-
-### b) `--click FILE.wav`
-- Writes the song with a 20 ms, 2 kHz decaying click at every interior cut time, as 16-bit WAV at the song's own sample rate and channel count.
-- The song is lowered by 6 dB so song plus click can never clip.
-- Clicks are placed at the analyzed cut times (after `--beat-offset`), not snapped to frames.
-- With `--click` and neither `--clips-dir` nor `--output`, the run stops after analysis and prints the cut list. On `Why20sec.mp3` this took about 3.4 s.
-- With both `--clips-dir` and `--output`, it renders as well. Passing only one of them is an error, as before.
-
-## Step 3: Clip continuity (new default)
-
-`plan_segments` keeps a cursor for each clip. For every slot it walks the playlist from the position after the previous pick. It takes the first clip that has at least the segment length left **and** at least `--min-clip-remain` left (default 0.3 s), and continues that clip from its cursor. Clips that don't qualify are skipped. When no clip has enough left, cursors wrap to 0. If no clip is long enough even from 0, one clip is looped, as before.
-
-`--restart-clips` gives the previous behavior unchanged: strict round-robin, where a clip whose remainder is too short restarts from 0.
-
-**Design decisions (please review)**
-1. **"Old behavior" means the pre-roadmap planner.** That planner already kept a cursor, but restarted a clip in place when its remainder was too short. That is what `--restart-clips` reproduces, so existing renders can be reproduced exactly.
-2. **No back-to-back repeats.** With two or more clips, the clip that just played is never picked for the next slot. Continuing the same clip would make the cut invisible, which defeats beat-syncing. Consequences:
-   - If every *other* clip is used up, those clips wrap to 0 while the clip that just played keeps its cursor. Example: clips A = 2.5 s and B = 10 s with 1 s segments give A0 B0 A1 B1 **A0 B2**, rather than resetting B or showing B twice in a row.
-   - The previous clip is reused only when no other clip can cover the slot even from 0.
-   - After a reshuffle (`--shuffle`/`--seed`), the new order never starts with the clip that just played.
-3. `--min-clip-remain` must be finite and `>= 0`. With `0`, tails are used right down to the segment length.
-
-## Step 4: Export for editors
-
-`--export-markers DIR` writes five files: `markers.csv`, `markers.edl`, `timeline.fcpxml`, `markers.json` and `import_markers.jsx`. It works with `--dry-run`, or on its own without `--clips-dir`/`--output` (then nothing is rendered).
-
-**Timing rules (all formats)**
-- Frames use the renderer's own rounding, `round(t * fps)` at `--fps`, so markers land on exactly the frames where the video cuts. Python rounds exact half-frames to even, the same as the renderer.
-- Timecodes are non-drop `HH:MM:SS:FF`.
-- `level_db` and `bass` come from the analyzer's debug rows. Debug mode is turned on automatically for the export; the table is still printed only with `--debug`/`--dry-run`.
-
-**The five files**
-- **CSV:** `time_s, timecode, type, level_db, bass`. Each drop adds a `drop_start` row and a `drop_end` row, with empty level and bass.
-- **EDL:** CMX3600 in the layout Resolve uses for timeline markers. Each marker is one event followed by a marker line, `|C:ResolveColorBlue |M:Cut 001 |D:1`. Drops are red markers spanning the section.
-- **FCPXML 1.9:** contains:
-  - a format matching the output resolution and fps;
-  - an audio-only asset pointing at the song (`file://` URI);
-  - one sequence holding the song clip, with a marker per cut (1 frame, with a level/bass note) and per drop (lasting the whole section).
-  
-  All times are exact `N/fps s` values. Markers at or past the song's last frame are dropped.
-- **JSON + JSX:** `import_markers.jsx` is an ExtendScript script (ES3-compatible, with a JSON fallback via `eval`). It reads `markers.json` from its own folder, or asks you to pick it.
-  - If layers are selected, it adds layer markers at `layer.startTime + t`.
-  - Otherwise it adds comp markers (needs AE 17.1 or newer).
-  - All markers go in one undo group. Drops get their duration and a red label.
-
-**Extra flag:** `--timecode-start` (default `00:00:00:00`). Resolve timelines start at `01:00:00:00` by default, and an EDL marker import only lines up when the start timecodes match. Pass `--timecode-start 01:00:00:00` for a default Resolve timeline. `time_s` is always measured from the start of the song.
-
-**Drop markers** use the analyzer's drop intervals (snapped to the beat, before `--beat-offset`). Cut markers include the offset, so they match the video cuts.
-
-**Validation:** tests parse the FCPXML with `xml.etree` and check:
-- version, format, asset, sequence and clip references;
-- that every marker start is on a frame boundary and has the expected value;
-- drop durations and the `--timecode-start` offset;
-- the EDL column layout and timecodes at 24/25/30/60 fps;
-- CSV rows and JSON contents.
-
-`node --check` confirms the JSX parses as JavaScript. The JSX was **not** run inside After Effects, and the imports were **not** tried in Resolve or Final Cut, because neither is available here.
+How I checked: dry runs (`--auto --dry-run --debug`) of all 29 songs in `input/` plus the 3 perfect presets, run before and after every fix and diffed line by line, plus `tools/compare_cuts.py`-style per-hit inspection of the drums stem.
 
 ---
 
-## How to try each feature
+## 1. Density filter dropped real typed hits
 
-The clips are the `.mp4` files in `input/`. Steps 1 and 2b run in a few seconds and render nothing.
+**Cause:** `--density auto` runs before `--hits`. In `low` sections it removes every sub point (and every 2nd beat in `half`), even ones carrying a kick/snare. ICEGERGERT's intro has its syncopated kick on the `+3` 16th, and all six were dropped as `no (density)`.
 
-```bash
-# 1. Presets: dry run with the tuned preset; explicit flags override it
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --dry-run
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --beat-offset -0.04 --dry-run
-#    save the effective options (no --audio: save only)
-.venv/bin/python main.py --preset presets/why20sec.yaml --min-interval 0.2 --save-preset presets/my_tweak.yaml
+**Fix:** with `--hits`, a grid point that has its own chosen-type hit within the hit window is never dropped for density. Eligibility is the same as in the hit assignment, so sub points still need a hit above `--hit-strength-percentile`. Hat-only points are still thinned. Density still thins every other point.
 
-# 2b. Click track: listen for sync, no video
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --click output/why_click.wav
+**Results:** ICEGERGERT +6 (all `K+H` on the intro's `+3` kicks), pursuit +12 (snares on beats dropped by `half`), Deathwish +16 and nyha +21 (intro K808s), still_feel +5, jessie +2, jesss1min +4, melisse/Onemorehour +1 each.
 
-# 2a. Proxy cache: first preview builds 480p proxies in .cache/proxies/, the second run reuses them
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --clips-dir input --output output/why_preview.mp4 --preview
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --clips-dir input --output output/why_preview.mp4 --preview
-#     render straight from the sources (old path)
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --clips-dir input --output output/why_nocache.mp4 --preview --no-cache
+**Holla and missing:** with the current code neither song has any `no (density)` row. Each is detected as a single section, so density keeps every point. Their intro `no hit` rows have no drums-stem onset at all (level -40 to -59 dB). A scan of each song's kick/snare hits finds every one cut, except Holla's hit at 0.003 s, which is before the first beat. Whatever you saw there came from an earlier run or code version; both songs are unchanged by this branch.
 
-# 3. Clip continuity (default) vs the previous behavior
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --clips-dir input --output output/why_cont.mp4 --preview
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --clips-dir input --output output/why_cont.mp4 --preview --min-clip-remain 0.5
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --clips-dir input --output output/why_restart.mp4 --preview --restart-clips
+## 2. Fast soft rolls missed (Don't Like 1.6-3.7 s)
 
-# 4. Editor markers (no render); use 01:00:00:00 for a default Resolve timeline
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --dry-run --export-markers output/why_markers
-.venv/bin/python main.py --audio input/Why20sec.mp3 --preset presets/why20sec.yaml --dry-run --export-markers output/why_markers_resolve --timecode-start 01:00:00:00
-#    drops mode also exports drop sections
-.venv/bin/python main.py --audio input/Why20sec.mp3 --mode drops --dry-run --export-markers output/why_drops
-```
+**Cause:** the hits were detected and classified correctly: an `S` roll every 0.151 s, which is a 6th of the tracked 0.91 s beat (triplets). The 16th grid has points every 0.227 s, so the reported grid points at 2.160, 2.600, 3.055 and 3.525 are 65-85 ms from the nearest roll hit, outside the ±40 ms window. That gives `no hit`, and the Hit column is empty because nothing is in the window.
 
-**Importing the markers**
-- **Resolve, EDL:** select the timeline, then *Timeline > Import > Timeline Markers from EDL…* and pick `markers.edl`. The timeline's start timecode must match `--timecode-start`.
-- **Resolve or Final Cut, FCPXML:** *File > Import > Timeline…* (Resolve) or *File > Import > XML…* (FCP) and pick `timeline.fcpxml`. This creates a timeline of the song with the markers on the audio clip.
-- **After Effects:** keep `markers.json` and `import_markers.jsx` in the same folder. Open the comp, optionally select the audio layer, then *File > Scripts > Run Script File…* and pick `import_markers.jsx`.
+**Fix (`_assign_roll_hits`):** a live grid point with *no* eligible hit at all may take the closest unclaimed chosen-type hit, under three conditions:
+- it lies closer to this point than to the neighbouring grid points;
+- it belongs to a regular roll: at least 3 consecutive chosen-type hits whose gaps differ by at most 1.3x;
+- the roll is faster than 0.9x the local grid step.
 
-## Unfinished / to verify
+These cuts snap to the hit as usual, and the debug label gets a `~` (`S~`).
 
-- **Not checked in the real apps:** Resolve, FCP and After Effects imports are covered only by file-level tests. Please try one import of each.
-- **Not measured:** the proxy-cache speed-up on the 4K/50 fps clips, since no full render was allowed.
-- **`--seed` in a preset implies shuffle,** and no CLI flag can remove the seed again (see Step 1).
-- **EDL event numbers** use 3 digits and grow to 4 past 999 markers. Strict CMX3600 readers may reject that; Resolve is expected to accept it, but this was not tested.
-- **CLAUDE.md:** none of the requests conflicted with it. No attribution or "generated by" text was added to commits, files or outputs, and all Python and test runs used `.venv/bin/python` / `.venv/bin/pytest`. `CLAUDE.md` gained a short "Project Notes" section (presets, media, proxy cache, clip planning, marker export); its existing rules are unchanged.
+**Results:** Don't Like 26 → 30. All four reported points now cut on roll snares (2.232, 2.534, 2.990, 3.593 hit times). Why20sec +1 (`S~` at 20.33). No other song was affected.
+
+## 3. Deathwish post-drop lone kicks
+
+**Cause:** from 17.26 s on, every beat has its kick 41-56 ms *before* it, so every beat said `no hit`. The Beat This! grid consistently lags the kicks.
+
+**Fix (`_assign_lone_kicks`, targeted, not a `--snap-to-onset` change):**
+- It applies only to a beat or downbeat (not a sub point) that has no eligible hit at all.
+- Such a beat may take a kick that no other point claimed, up to 60 ms away, provided the kick is closer to it than to its neighbouring grid points.
+- The label is `K~`.
+- It only runs with a hit window of at least the default 40 ms; an explicitly narrower `--snap-to-onset` is respected.
+
+**Results:** Deathwish 62 → 80, with all 18 new cuts on post-drop beats. kaw +5, REMIX1MIN +5, REMIX30 +3, Don't Like +1, all kicks or K+S 40-60 ms off their beat. In kaw, one new beat K+S outranked a weaker K808 on the preceding 16th under the existing min-interval rule.
+
+## 4. stillloveyou: cuts not in rhythm after the 808 fix
+
+Findings:
+1. **Erratic Beat This! grid (confirmed, not fixed):**
+   - no beats at all before 6.82 s;
+   - ~0.51 s beats (118 BPM) from 8.3-16 s, then ~0.39 s (154 BPM);
+   - spurious 0.14-0.22 s beats at 16.0, 18.5, 19.9, 20.2 and 25.1 s;
+   - downbeats 0.16-2.1 s apart (bar sizes 1-5 beats).
+   Fixing this means changing beat detection, which the rules forbid.
+2. **808 notes counted twice (fixed):** the drums stem is almost empty here (−40 to −50 dB), so nearly every cut is a bass-stem 808. 10 notes fired the low-band attack detector twice, 55-78 ms apart, because the 808's low end swells in two steps. That produced cut pairs like 17.444/17.496, 25.647/25.696 and 26.790/26.866. Without the duplicates, the 808 attacks fall on a steady ~0.385 s pulse with syncopation.
+3. **"Melodic 808 note changes":** the pitch at each attack changes on almost every note, as in any trap 808 line. Pitch can't separate a note change from a new hit, so I found no safe rule. Sustained or gliding notes without a new attack already give no kick (existing `low_attacks` rule).
+
+**Fix:** in `add_808`, a low attack less than 90 ms after the attack that started the previous note is the same note and is skipped. 90 ms keeps real 808 notes a 16th apart up to ~166 BPM.
+
+**Results:**
+- stillloveyou 37 → 34: the three stutter cuts are gone. The remaining close pair, 16.707/16.768, is two real drums-stem kicks (a flam).
+- Other songs: nyha and Why20sec cuts move 30-50 ms earlier, onto the note's first attack. jessie and jesss1min each lose one swell-only cut.
+- Songs with no 808 changes (thug, daynight) still get the untouched drums-only result.
+
+## 5. FCPXML for DaVinci Resolve 20
+
+**Checked:**
+- Exports (30/24/25 fps, `--timecode-start 01:00:00:00`, drops + sections, a path with a space) validate against Apple's **FCPXML 1.9 DTD** with lxml. The same documents also validate as 1.10 and 1.11. The DTDs came from the CommandPost repository and are not committed.
+- Frame rates: `frameDuration 1/fps s`, and every marker/duration is an `N/fps s` rational on a frame boundary. `tcStart`/clip `offset` match `--timecode-start`, with NDF. `--fps` is an integer and `--resolution` only allows 1920x1080/1080x1920, so NTSC rates (23.976/29.97) can't be exported; that would need a `1001/30000s` format.
+
+**Fixed:**
+- **Same-frame markers:** a cut on a downbeat, or a drop/section starting on a cut, used to produce 2 markers on one frame (8-11 per file in my exports). Resolve keeps one marker per frame, so the others were lost on import. They are now one marker: `Cut 003 / Bar 001`, notes joined with `; `, longest duration kept. CSV/EDL/JSON are unchanged.
+- **`--marker-paths {absolute,relative}`:**
+  - The default `absolute` writes the `file://` URI, as before.
+  - `relative` writes a percent-encoded path relative to the export folder, e.g. `../my%20song.mp3`, falling back to absolute when none exists.
+  - It's a per-run option, not saved by `--save-preset`.
+
+**Not verified:** I couldn't open the files in Resolve 20 itself (no Resolve on this machine). FCPXML 1.9 is within what Resolve imports. Resolve may ask to relink a relative path; the markers import either way.
+
+---
+
+## Cut counts per song (`--auto`, dry run)
+
+| 4raws20 | 18 | 18 | 18 | 18 |
+| addiction20 | 29 | 29 | 29 | 29 |
+| champagne20 | 25 | 25 | 25 | 25 |
+| DarkFanYe20 | 47 | 47 | 47 | 47 |
+| daynight1min | 119 | 119 | 119 | 119 |
+| daynight | 48 | 48 | 48 | 48 |
+| Deathwish20 | 46 | 62 | 80 | 80 |
+| DEVILlie20 | 55 | 55 | 55 | 55 |
+| Don_t Like20 | 26 | 30 | 31 | 31 |
+| Dracula20 | 46 | 46 | 46 | 46 |
+| Holla20sec | 18 | 18 | 18 | 18 |
+| ICEGERGERT30 | 46 | 52 | 52 | 52 |
+| IVOXYGEN20 | 32 | 32 | 32 | 32 |
+| jessie | 36 | 38 | 38 | 37 |
+| jesss1min | 103 | 107 | 107 | 106 |
+| kaw | 92 | 92 | 97 | 97 |
+| melisse20 | 42 | 43 | 43 | 43 |
+| missing20 | 46 | 46 | 46 | 46 |
+| nyha20 | 45 | 66 | 66 | 66 |
+| Onemorehour25 | 41 | 42 | 42 | 42 |
+| P_daynight | 48 | 48 | 48 | 48 |
+| P_thug | 53 | 53 | 53 | 53 |
+| pursuit | 74 | 86 | 86 | 86 |
+| P_why20sec | 47 | 47 | 47 | 47 |
+| REMIX1MIN | 116 | 116 | 121 | 121 |
+| REMIX30 | 62 | 62 | 65 | 65 |
+| Sleepwalker20 | 39 | 39 | 39 | 39 |
+| still_feel | 34 | 39 | 39 | 39 |
+| stillloveyou | 34 | 37 | 37 | 34 |
+| thug | 53 | 53 | 53 | 53 |
+| wherewereyou20 | 41 | 41 | 41 | 41 |
+| Why20sec | 57 | 58 | 58 | 58 |
+
+`P_*` = the perfect presets (byte-identical). daynight1min and IVOXYGEN20 have identical cut lists; only their debug labels changed.
+
+**Uncut kick/snare hits** (drums-stem K/S hits with no cut within 70 ms, current classifier): Deathwish 44 → 10, nyha 23 → 1, ICEGERGERT 7 → 1, Don't Like 11 → 6, stillloveyou 9 → 6, Onemorehour 6 → 5, Holla 1 → 1, missing 0 → 0.
+
+**Eval** (`eval/run_eval.py`, Why20sec, a machine-made `baseline, needs manual review` annotation): `preset-why20sec` stays 1.000. `auto-medium` drops 0.598 → 0.574 and `auto-smooth` 0.452 → 0.409. That annotation is the preset's own output, so this only measures agreement with it. The difference comes from the new roll cut at 20.33 s and the 808 cut moving 49 ms earlier, onto the note's first attack.
+
+## Previews
+
+`output/overnight/<song>.mp4` (`--auto --preview`, clips from `input/`) with the run's `--debug` log as `<song>_debug.txt`, for the 15 songs whose cuts changed.
+
+All 15 rendered without errors (Deathwish20, Don_t_Like20, ICEGERGERT30, jessie, jesss1min, kaw, melisse20, nyha20, Onemorehour25, pursuit, REMIX1MIN, REMIX30, still_feel, stillloveyou, Why20sec). Every render has the same number of segments as its dry run. `tools/check_cut_timing.py` on Deathwish20 matched 80/80 cuts and on Don_t_Like20 31/31 cuts, all within 1 frame, with no unexpected cuts.
+
+## Not fixed, and why
+
+- **stillloveyou's beat grid** (no beats before 6.8 s, tempo jump, spurious short beats): beat detection is off-limits. Hits in 0-6.8 s get no cut because there is no grid point there.
+- **Don't Like: the other roll hits:** a triplet roll has 6 hits per beat but the grid has 4 points, so 6 roll hits in the song stay uncut. Adding cuts with no grid point would break "one grid point, one cut".
+- **Melodic 808 lines:** no rule I found tells a new 808 note from a pitch change; only the double-trigger was fixable.
+- **Resolve 20 import itself:** verified against the DTD, not in the application.
