@@ -45,18 +45,28 @@ a hit there is a cut, where there is none there is no cut. It is the same as
 
 ```bash
 --auto --mode spikes --analyze-on drums --hits kick,snare --min-interval 0 --min-level-db -5 \
-       --snap-to-onset 40 --lead-frames 2 --match-snares
+       --snap-to-onset 40 --lead-frames 2 --match-snares --steady-hits
 ```
+
+with one difference: the level limit follows the song. When its own loud kicks and snares sit below -1 dB on
+the drums stem (one much louder spike can push all the others down), the limit is 4 dB under them instead of
+-5, but never lower than -12.
 
 It prints a table showing each value, including the level limit really used, and the reason for it.
 
 Anything you set yourself, on the command line or in a preset, overrides the automatic value:
 
-- `--min-level-db -8` lets quieter hits through; `-3` keeps only the loudest.
+- `--min-level-db -8` lets quieter hits through; `-3` keeps only the loudest. It replaces the per-song limit.
 - `--hits kick` cuts on kicks only. `--hits off` cuts on every loud onset of the drums stem.
 - `--detect-808` also counts 808 kicks, which Demucs puts in the bass stem (off by default in every mode).
 - `--no-match-snares` turns off a check that is on here: a hit whose sound clearly matches the song's own
   snares or claps better than its hats counts as a snare, even slightly below the level limit (debug label `S*`).
+- `--no-steady-hits` turns off another check that is on here: where no cut falls for 2.5 s or more, at least 5
+  evenly spaced loud hits that are no kick or snare (a hat that carries the beat alone) get cuts too. Fast hat
+  patterns don't, and an empty step never does.
+- `--skip-doubles pickup`, `repeat` or `pickup,repeat` (off by default) makes one cut out of a double hit.
+  `pickup` drops a kick up to 0.2 s before a snare; `repeat` drops a kick 0.2-0.32 s after another kick. Three or
+  more cuts less than 0.2 s apart are a roll and stay.
 - `--cut-808` (experimental, off by default) gives every struck 808 in the bass stem its own cut, for songs
   whose kicks are 808s. Slides and swells of a held 808 give no cut; `--debug` lists every candidate. A kick in
   the drums stem that is only the 808 still ringing (nothing starts there in the full mix) gets no cut. In songs
@@ -93,7 +103,7 @@ rated perfect are in `presets/*_perfect.yaml`. `tests/test_baselines.py` pins th
 
 ## Known limitations
 
-- The level limit is one number for the whole song: hits in a quiet intro can fall below it (`--intro-beats` helps only in songs whose first cut is an 808).
+- The level limit is one number per song, not per section: hits in a quiet intro can fall below it (`--intro-beats` helps only in songs whose first cut is an 808).
 - 808 kicks get cuts only with `--cut-808` (or `--detect-808` on the beat grid), and only on a new attack: a held or gliding 808 gives no cut.
 - In `--mode beats`, the section density filter can skip hits in quiet intros.
 - Claps that look like hi-hats in the drums stem (no mid band) stay hats.
