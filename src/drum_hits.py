@@ -180,6 +180,63 @@ def hit_spectra(y: np.ndarray, sr: int, times) -> np.ndarray:
     return out - out.mean(axis=1, keepdims=True)
 
 
+def _sound_groups(hits: dict, y: np.ndarray, sr: int, labels: dict[str, set], exact: set) -> tuple[np.ndarray, dict]:
+    """``(loud, {name: mask})``: hits within ``MATCH_LEVEL_DB`` of the stem's peak, and those carrying each label.
+
+    A group in ``exact`` takes hits with only that label, the others any hit that includes it.
+    """
+    from src.audio_analyzer import _peak_levels_db
+
+    peak = 20.0 * np.log10(max(float(np.abs(y).max()), 1e-9))
+    loud = _peak_levels_db(y, sr, np.asarray(hits["times"], float)) >= peak - MATCH_LEVEL_DB
+    return loud, {g: np.array([bool(ok) and (t == want if g in exact else want <= t)
+                               for ok, t in zip(loud, hits["types"])], bool) for g, want in labels.items()}
+
+
+def _sound_distances(spec: np.ndarray, i: int, groups: dict) -> tuple[np.ndarray, dict[str, float]]:
+    """Hit ``i``'s RMS dB distance to every hit, and to each group (median of its ``MATCH_NEAREST`` nearest)."""
+    dist = np.sqrt(np.mean((spec - spec[i]) ** 2, axis=1))
+    dist[i] = np.inf
+    near = {g: np.sort(dist[m])[:MATCH_NEAREST] for g, m in groups.items()}
+    return dist, {g: float(np.median(v)) if v.size else np.inf for g, v in near.items()}
+
+
+# ---- hats labelled as snares: one hat sound whose mid band sits on the snare threshold ----------------
+# Thresholds measured on 21 songs, see CLEAN_HITS_REPORT.md.
+FALSE_SNARE_MAX_DB = 3.0  # as close as this to the song's hats (offbeat hats: <= 2.7; next S-only hits: >= 3.2)
+FALSE_SNARE_MARGIN_DB = 2.0  # and closer to them than to the K+S backbeat by this (offbeat hats: >= 3.1; next: 0.6)
+
+
+def drop_false_snares(hits: dict, y: np.ndarray, sr: int) -> dict:
+    """Relabel an S-only hit as hat when it is the same sound as the song's own hats, not its backbeat snare.
+
+    A bright hat with some mid band can fall on either side of the fixed snare
+    thresholds, so one sound is labelled ``S`` on some hits and ``H`` on others.
+    An S-only hit becomes a hat when it is within ``FALSE_SNARE_MAX_DB`` of the
+    song's hats (``_sound_distances``) and at least ``FALSE_SNARE_MARGIN_DB``
+    closer to them than to its confirmed backbeat snare, the ``K+S`` hits.
+    Songs with fewer than ``MATCH_NEAREST`` hats or ``K+S`` hits are left
+    alone. Returns ``hits`` itself when nothing changes.
+    """
+    times = np.asarray(hits["times"], float)
+    if times.size == 0 or y.size == 0:
+        return hits
+    loud, groups = _sound_groups(hits, y, sr, {"hat": {"hat"}, "backbeat": {"kick", "snare"}}, exact={"hat"})
+    if min(m.sum() for m in groups.values()) < MATCH_NEAREST:
+        return hits
+    spec = hit_spectra(y, sr, times)
+    false = set()
+    for i in np.flatnonzero(loud):
+        if hits["types"][i] != {"snare"}:
+            continue
+        _, d = _sound_distances(spec, i, groups)
+        if d["hat"] <= FALSE_SNARE_MAX_DB and d["backbeat"] - d["hat"] >= FALSE_SNARE_MARGIN_DB:
+            false.add(int(i))
+    if not false:
+        return hits
+    return {**hits, "types": [{"hat"} if i in false else t for i, t in enumerate(hits["types"])]}
+
+
 def match_snares(hits: dict, y: np.ndarray, sr: int) -> dict:
     """Relabel hat/untyped hits that clearly are the song's own snare or clap (``--match-snares``).
 
@@ -195,16 +252,11 @@ def match_snares(hits: dict, y: np.ndarray, sr: int) -> dict:
     Returns ``hits`` itself when nothing changes, else a copy with ``matched``
     (``{hit index: indices of the snares it matched}``).
     """
-    from src.audio_analyzer import _peak_levels_db
-
     times = np.asarray(hits["times"], float)
     if times.size == 0 or y.size == 0:
         return hits
-    loud = _peak_levels_db(y, sr, times) >= 20.0 * np.log10(max(float(np.abs(y).max()), 1e-9)) - MATCH_LEVEL_DB
     types = hits["types"]
-    group = {"snare": np.array([ok and "snare" in t for ok, t in zip(loud, types)], bool),
-             "hat": np.array([ok and t == {"hat"} for ok, t in zip(loud, types)], bool),
-             "kick": np.array([ok and t == {"kick"} for ok, t in zip(loud, types)], bool)}
+    loud, group = _sound_groups(hits, y, sr, {t: {t} for t in TYPES}, exact={"hat", "kick"})
     if min(group["snare"].sum(), group["hat"].sum()) < MATCH_NEAREST:
         return hits
     spec = hit_spectra(y, sr, times)
@@ -212,10 +264,7 @@ def match_snares(hits: dict, y: np.ndarray, sr: int) -> dict:
     for i in np.flatnonzero(loud):
         if types[i] & {"kick", "snare"}:
             continue
-        dist = np.sqrt(np.mean((spec - spec[i]) ** 2, axis=1))
-        dist[i] = np.inf
-        near = {g: np.sort(dist[m])[:MATCH_NEAREST] for g, m in group.items()}
-        d = {g: float(np.median(v)) if v.size else np.inf for g, v in near.items()}
+        dist, d = _sound_distances(spec, i, group)
         if d["snare"] <= MATCH_MAX_DB and min(d["hat"], d["kick"]) - d["snare"] >= MATCH_MARGIN_DB:
             snares = np.flatnonzero(group["snare"])
             matched[int(i)] = [int(j) for j in snares[np.argsort(dist[snares])[:MATCH_NEAREST]]]
@@ -235,7 +284,9 @@ def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None, snares_by
     merged in by ``add_808``; the result then also has ``k808`` (one bool per
     onset), ``bleed_kicks`` and ``added_808`` when anything changed. Songs
     where nothing changes get the drums-only result unchanged.
-    ``snares_by_match`` first runs ``match_snares`` on the drums-only result.
+    S-only hits that are really the song's hats are always relabelled
+    (``drop_false_snares``); ``snares_by_match`` then runs ``match_snares``,
+    both on the drums-only result.
     """
     from src.audio_analyzer import _onset_peaks
 
@@ -244,6 +295,7 @@ def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None, snares_by
     types, type_strength = classify_features(feats)
     hits = {"times": np.asarray(times, float), "strengths": np.asarray(strengths, float),
             "types": types, "type_strength": type_strength}
+    hits = drop_false_snares(hits, y, sr)
     if snares_by_match:
         hits = match_snares(hits, y, sr)
     if y_bass is not None:
