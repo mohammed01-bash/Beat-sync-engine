@@ -464,6 +464,29 @@ def _lead_cuts(cands: list[_Candidate], duration: float, lead_frames: int, fps: 
 
 
 DEFAULT_HIT_WINDOW_MS = 40.0
+MATCHED_LEVEL_DROP_DB = 3.0  # --match-snares: a matched hit may be this much quieter than the snares it matched
+
+
+def _revive_matched(cands: list[_Candidate], hits: dict, hit_levels: np.ndarray, level_gate: float,
+                    window: float) -> None:
+    """``--match-snares``: a matched snare slightly below the level gate still counts.
+
+    ``hits["matched"]`` maps a relabelled hit to the confirmed snares it
+    matched. A candidate dropped as ``quiet`` comes back when the onset
+    nearest to it (within ``window``) is such a hit and its level is within
+    ``MATCHED_LEVEL_DROP_DB`` of those snares' median level, or of the gate
+    when they are below it, so the limit is never more than that under the
+    gate. No other quiet candidate is touched.
+    """
+    times = np.asarray(hits["times"], float)
+    for c in cands:
+        if c.reason != "quiet":
+            continue
+        i = int(np.argmin(np.abs(times - c.time)))
+        if i in hits["matched"] and abs(times[i] - c.time) <= window + 1e-9:
+            ref = max(float(np.median(hit_levels[hits["matched"][i]])), level_gate)
+            if c.level_db >= ref - MATCHED_LEVEL_DROP_DB:
+                c.reason = None
 
 
 def _hit_rank(c: _Candidate) -> int:
@@ -492,7 +515,8 @@ def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], stro
     ``c.hit`` is the debug label from the same decision: a chosen type in
     upper case counts for this candidate, lower case means it is there but
     below the percentile; other types are shown as found. A kick from the
-    bass stem (``hits["k808"]``) reads ``K808``.
+    bass stem (``hits["k808"]``) reads ``K808``, a snare from
+    ``--match-snares`` (``hits["matched"]``) ``S*``.
     """
     from src.drum_hits import LETTER, TYPES
 
@@ -500,6 +524,7 @@ def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], stro
     strengths = np.asarray(hits["strengths"], float)
     typed = np.array([any(k in s for k in hit_types) for s in hits["types"]], dtype=bool)
     k808 = hits.get("k808")
+    matched = hits.get("matched", {})
     eligible: dict[int, list[int]] = {}
     for c in cands:
         near = np.flatnonzero(np.abs(times - c.time) <= window + 1e-9)
@@ -513,6 +538,8 @@ def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], stro
                 continue
             counted = k not in hit_types or any(i in ok for i in on)
             letter = LETTER[k] + ("808" if k == "kick" and k808 is not None and any(k808[i] for i in on) else "")
+            if k == "snare" and any(i in matched for i in on):
+                letter += "*"
             letters.append(letter if counted else letter.lower())
         c.hit = "+".join(letters)
         c.hit_index = None
@@ -1235,6 +1262,9 @@ def analyze_beats(
         strong = chosen_hits(drum_hits, list(hit_types), hit_percentiles)
         hit_all_t = np.asarray(drum_hits["times"], float)
         hit_all_s = np.asarray(drum_hits["strengths"], float)
+        if drum_hits.get("matched") and "snare" in hit_types and (mode != "beats" or min_level_db is not None):
+            hit_levels = _peak_levels_db(y if y_gate is None else y_gate, sr, hit_all_t)
+            _revive_matched(cands, drum_hits, hit_levels, level_gate, hit_window_ms / 1000.0)
         _assign_hits(cands, drum_hits, list(hit_types), strong, hit_window_ms / 1000.0)
         _space_hit_cuts(cands, duration, beat_offset, hit_all_s)
         cut_points = [0.0] + sorted(round(c.cut_time, 6) for c in cands if c.reason is None) + [round(duration, 6)]
@@ -1264,6 +1294,9 @@ def analyze_beats(
                          "percentiles": {k: float((hit_percentiles or {}).get(k, 0.0)) for k in hit_types},
                          "onsets": counts(drum_hits["types"]), "chosen_onsets": int(strong.sum()),
                          "cuts": {k: sum(c.hit_kind == k for c in kept) for k in hit_types}}
+        if drum_hits.get("matched"):
+            extra["hits"]["matched"] = {"onsets": len(drum_hits["matched"]),
+                                        "cuts": sum(c.hit_index in drum_hits["matched"] for c in kept)}
         if "k808" in drum_hits:
             k808 = np.asarray(drum_hits["k808"], bool)
             extra["hits"]["k808"] = {"onsets": int(k808.sum()), "added": int(drum_hits.get("added_808", 0)),

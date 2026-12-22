@@ -177,6 +177,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="--hits: also count 808 kicks, which Demucs puts in the bass stem, as kicks, "
                              "and drop drums-stem kicks that are only 808 bleed; debug 'K808' and an "
                              "'808' line (default: off in every mode, --auto included).")
+    parser.add_argument("--match-snares", action=argparse.BooleanOptionalAction, default=False,
+                        help="--hits, experimental: relabel a hat or untyped hit as snare when its spectrum "
+                             "clearly matches the song's own snares/claps better than its hats and kicks "
+                             "(debug 'S*'); such a hit may be up to 3 dB quieter than the snares it matches, "
+                             "even below --min-level-db (default: off, --auto included).")
     parser.add_argument("--hit-strength-percentile", metavar="P|TYPE=P,...", default=None,
                         help="--hits: drop weak hits, below this percentile (0-100) of their type's "
                              "band level in the song; one number for every type or per type, e.g. "
@@ -633,7 +638,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         # --detect-808: 808 kicks live in the bass stem (src.drum_hits.add_808).
         use_808 = args.detect_808 and stems.get("bass")
         y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0] if use_808 else None
-        kwargs.update(drum_hits=classify(y_dr, sr_dr, y_bass), hit_types=args.hit_types,
+        match = {"snares_by_match": True} if args.match_snares else {}
+        kwargs.update(drum_hits=classify(y_dr, sr_dr, y_bass, **match), hit_types=args.hit_types,
                       hit_percentiles=args.hit_percentiles,
                       hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)
     density_method = None
@@ -696,6 +702,9 @@ def adaptive_summary(analysis: dict) -> list[str]:
                      f"chosen {'+'.join(LETTER[k] for k in hits['types'])} within +/-{hits['window_ms']:g} ms"
                      + (f" ({pct})" if pct else "") + f": {hits['chosen_onsets']} hits; cuts "
                      + ", ".join(f"{LETTER[k]} {n}" for k, n in hits["cuts"].items()))
+        if "matched" in hits:  # only with --match-snares, when it relabelled something
+            m = hits["matched"]
+            lines.append(f"Matched snares: {m['onsets']} hat/untyped hits relabelled S*; cuts on them {m['cuts']}")
         if "k808" in hits:  # only when the bass stem changed something
             k = hits["k808"]
             lines.append(f"808 (bass stem): {k['onsets']} kick onsets marked 808 ({k['added']} new), "

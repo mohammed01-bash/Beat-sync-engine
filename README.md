@@ -55,6 +55,8 @@ Anything you set yourself, on the command line or in a preset, overrides the aut
 - `--min-level-db -8` lets quieter hits through; `-3` keeps only the loudest.
 - `--hits kick` cuts on kicks only. `--hits off` cuts on every loud onset of the drums stem.
 - `--detect-808` also counts 808 kicks, which Demucs puts in the bass stem (off by default in every mode).
+- `--match-snares` (experimental) also counts a hit as a snare when its sound clearly matches the song's own
+  snares or claps better than its hats, even slightly below the level limit (debug label `S*`).
 
 **Beat-grid mode:** `--auto --mode beats` cuts on the tracked beats instead: Beat This! tracker, Demucs
 drums stem as the gate source, section density, `--hits kick,snare --subdivide 4`, 40 ms onset snap, a

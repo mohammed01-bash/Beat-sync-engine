@@ -146,7 +146,80 @@ def classify_features(feats: dict[str, dict[str, np.ndarray]]) -> tuple[list[set
     return types, {t: rel[TYPE_BAND[t]] for t in TYPES}
 
 
-def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None) -> dict:
+# ---- --match-snares: hits that sound like the song's own snares/claps but missed a fixed threshold -----
+# Thresholds measured on 21 songs, see REAL_HITS_REPORT.md.
+MATCH_BANDS = 32  # mel bands, 200 Hz-16 kHz (above the kick/808 range)
+MATCH_WINDOWS = ((0.0, 0.03), (0.03, 0.07))  # attack and body after the onset (s)
+MATCH_FLOOR_DB = 50.0  # bands this far below the hit's loudest band count as silent
+MATCH_NEAREST = 3  # distance to a group = median of the distances to its 3 nearest hits
+MATCH_LEVEL_DB = 14.0  # only hits within this of the stem's peak are compared or relabelled
+MATCH_MAX_DB = 3.4  # typical 90th percentile of a confirmed snare's distance to the song's other snares
+MATCH_MARGIN_DB = 2.0  # closer to the snares than to hats and kicks by this (ambiguous group: <= 1.0)
+
+
+def hit_spectra(y: np.ndarray, sr: int, times) -> np.ndarray:
+    """Per hit, its spectrum shape (dB, overall level removed) over ``MATCH_WINDOWS``."""
+    import librosa
+
+    mel = librosa.feature.melspectrogram(y=y, sr=sr, n_fft=N_FFT, hop_length=HOP, n_mels=MATCH_BANDS,
+                                         fmin=200.0, fmax=min(16000.0, sr / 2), power=2.0)
+    db = 10.0 * np.log10(np.maximum(mel, 1e-10))
+    out = np.zeros((len(times), MATCH_BANDS * len(MATCH_WINDOWS)))
+    for i, t in enumerate(times):
+        f = min(int(round(t * sr / HOP)), db.shape[1] - 1)
+        for k, (a, b) in enumerate(MATCH_WINDOWS):
+            lo = min(f + int(round(a * sr / HOP)), db.shape[1] - 1)
+            hi = max(f + int(round(b * sr / HOP)), lo + 1)
+            out[i, k * MATCH_BANDS:(k + 1) * MATCH_BANDS] = db[:, lo:hi].mean(axis=1)
+    out = np.maximum(out, out.max(axis=1, keepdims=True) - MATCH_FLOOR_DB)
+    return out - out.mean(axis=1, keepdims=True)
+
+
+def match_snares(hits: dict, y: np.ndarray, sr: int) -> dict:
+    """Relabel hat/untyped hits that clearly are the song's own snare or clap (``--match-snares``).
+
+    The band thresholds of ``classify_features`` are fixed, so a slightly
+    quieter or duller copy of the snare can miss one of them. Each loud hit
+    without a kick or snare label is compared (RMS dB difference of
+    ``hit_spectra``) with the song's confirmed snares, hats and kicks. It
+    becomes a snare when it is within ``MATCH_MAX_DB`` of the snares and at
+    least ``MATCH_MARGIN_DB`` closer to them than to the hats and the kicks.
+    A song with fewer than ``MATCH_NEAREST`` snares or hats is left alone:
+    there is nothing to tell the two apart with.
+
+    Returns ``hits`` itself when nothing changes, else a copy with ``matched``
+    (``{hit index: indices of the snares it matched}``).
+    """
+    from src.audio_analyzer import _peak_levels_db
+
+    times = np.asarray(hits["times"], float)
+    if times.size == 0 or y.size == 0:
+        return hits
+    loud = _peak_levels_db(y, sr, times) >= 20.0 * np.log10(max(float(np.abs(y).max()), 1e-9)) - MATCH_LEVEL_DB
+    types = hits["types"]
+    group = {"snare": np.array([ok and "snare" in t for ok, t in zip(loud, types)], bool),
+             "hat": np.array([ok and t == {"hat"} for ok, t in zip(loud, types)], bool),
+             "kick": np.array([ok and t == {"kick"} for ok, t in zip(loud, types)], bool)}
+    if min(group["snare"].sum(), group["hat"].sum()) < MATCH_NEAREST:
+        return hits
+    spec = hit_spectra(y, sr, times)
+    matched = {}
+    for i in np.flatnonzero(loud):
+        if types[i] & {"kick", "snare"}:
+            continue
+        dist = np.sqrt(np.mean((spec - spec[i]) ** 2, axis=1))
+        dist[i] = np.inf
+        near = {g: np.sort(dist[m])[:MATCH_NEAREST] for g, m in group.items()}
+        d = {g: float(np.median(v)) if v.size else np.inf for g, v in near.items()}
+        if d["snare"] <= MATCH_MAX_DB and min(d["hat"], d["kick"]) - d["snare"] >= MATCH_MARGIN_DB:
+            snares = np.flatnonzero(group["snare"])
+            matched[int(i)] = [int(j) for j in snares[np.argsort(dist[snares])[:MATCH_NEAREST]]]
+    if not matched:
+        return hits
+    return {**hits, "types": [{"snare"} if i in matched else t for i, t in enumerate(types)], "matched": matched}
+
+
+def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None, snares_by_match: bool = False) -> dict:
     """Onsets of a drums signal with their types: ``{"times", "strengths", "types", "type_strength"}``.
 
     ``strengths`` are the normalized onset strengths, ``types`` a set per
@@ -157,6 +230,7 @@ def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None) -> dict:
     merged in by ``add_808``; the result then also has ``k808`` (one bool per
     onset), ``bleed_kicks`` and ``added_808`` when anything changed. Songs
     where nothing changes get the drums-only result unchanged.
+    ``snares_by_match`` first runs ``match_snares`` on the drums-only result.
     """
     from src.audio_analyzer import _onset_peaks
 
@@ -165,6 +239,8 @@ def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None) -> dict:
     types, type_strength = classify_features(feats)
     hits = {"times": np.asarray(times, float), "strengths": np.asarray(strengths, float),
             "types": types, "type_strength": type_strength}
+    if snares_by_match:
+        hits = match_snares(hits, y, sr)
     if y_bass is not None:
         hits = add_808(hits, feats, y, y_bass, sr)
     return hits
@@ -294,7 +370,11 @@ def add_808(hits: dict, feats: dict, y_drums: np.ndarray, y_bass: np.ndarray, sr
     ts = {k: list(np.asarray(v, float)) + [-120.0] * len(added) for k, v in hits["type_strength"].items()}
     ts["kick"] = list(kick_level) + [a[2] for a in added]
     order = np.argsort(np.asarray(out_t), kind="stable")
-    return {"times": np.asarray(out_t, float)[order], "strengths": np.asarray(out_s, float)[order],
+    extra = {}
+    if hits.get("matched"):  # follow the hits to their new positions
+        new = {int(old): k for k, old in enumerate(order)}
+        extra["matched"] = {new[i]: [new[j] for j in js] for i, js in hits["matched"].items()}
+    return {**extra, "times": np.asarray(out_t, float)[order], "strengths": np.asarray(out_s, float)[order],
             "types": [types[i] for i in order],
             "type_strength": {k: np.asarray(v, float)[order] for k, v in ts.items()},
             "k808": np.asarray(flags, dtype=bool)[order], "bleed_kicks": len(bleed), "added_808": len(added)}
