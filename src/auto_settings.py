@@ -76,7 +76,8 @@ def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict 
     packages are missing. With ``hits`` (the user passed --hits) the drum-type
     filter replaces the relative gate. With ``mode="spikes"`` (plain
     ``--auto``) the drums stem itself is analyzed, there is no relative gate
-    and no section density: every loud kick/snare gets its cut. Options in
+    and no section density: every loud kick/snare gets its cut, and (with
+    ``hits``) ``--match-snares`` is on. Options in
     ``user_set`` keep the user's value.
     """
     user_values = user_values or {}
@@ -98,6 +99,8 @@ def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict 
             ("gate", "absolute", "one level limit (min-level-db), no percentile thinning"),
             ("density", "off", "no beat grid to thin"),
         ]
+        if hits:
+            rows.append(("match_snares", True, "hits that match the song's own snares/claps count as snares (S*)"))
     else:
         rows = [
             ("beat_tracker", *tracker),

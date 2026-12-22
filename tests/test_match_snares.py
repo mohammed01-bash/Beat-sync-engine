@@ -119,7 +119,7 @@ def test_no_other_quiet_hit_passes_the_gate(tmp_path):
     assert hats and not any(r["kept"] for r in hats)
 
 
-def test_flag_is_off_by_default_and_reaches_the_classifier(tmp_path, monkeypatch):
+def test_flag_is_off_without_auto_and_reaches_the_classifier(tmp_path, monkeypatch):
     from src.ai import stems
 
     path = str(tmp_path / "s.wav")
@@ -131,4 +131,3 @@ def test_flag_is_off_by_default_and_reaches_the_classifier(tmp_path, monkeypatch
     base = ["--audio", path, "--dry-run", "--mode", "spikes", "--hits", "snare"]
     assert cli.main(base) == 0 and cli.main(base + ["--match-snares"]) == 0
     assert seen == [{}, {"snares_by_match": True}]
-    assert cli.parse_args(["--audio", "a", "--dry-run", "--auto"]).match_snares is False

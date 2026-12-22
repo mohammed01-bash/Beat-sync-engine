@@ -178,10 +178,11 @@ def build_parser() -> argparse.ArgumentParser:
                              "and drop drums-stem kicks that are only 808 bleed; debug 'K808' and an "
                              "'808' line (default: off in every mode, --auto included).")
     parser.add_argument("--match-snares", action=argparse.BooleanOptionalAction, default=False,
-                        help="--hits, experimental: relabel a hat or untyped hit as snare when its spectrum "
+                        help="--hits: relabel a hat or untyped hit as snare when its spectrum "
                              "clearly matches the song's own snares/claps better than its hats and kicks "
                              "(debug 'S*'); such a hit may be up to 3 dB quieter than the snares it matches, "
-                             "even below --min-level-db (default: off, --auto included).")
+                             "even below --min-level-db (default: off; on with --auto in spikes mode, "
+                             "--no-match-snares turns it off).")
     parser.add_argument("--hit-strength-percentile", metavar="P|TYPE=P,...", default=None,
                         help="--hits: drop weak hits, below this percentile (0-100) of their type's "
                              "band level in the song; one number for every type or per type, e.g. "
@@ -261,7 +262,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--auto", action=argparse.BooleanOptionalAction, default=False,
                         help="Cut on every real kick/snare hit: --mode spikes --analyze-on drums --hits "
                              f"kick,snare --min-interval 0 --min-level-db {AUTO_SPIKES_MIN_LEVEL_DB:g} "
-                             "--snap-to-onset 40 --lead-frames 2; no beat grid, no spacing. With --mode "
+                             "--snap-to-onset 40 --lead-frames 2 --match-snares; no beat grid, no spacing. With --mode "
                              "beats it cuts on the beat grid instead: --beat-tracker beatthis, "
                              "--gate-source drums, --density auto, --hits kick,snare --subdivide 4, snap "
                              "40, lead 2, and --start-bpm (with a half/double tempo check), "

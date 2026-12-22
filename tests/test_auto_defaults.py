@@ -116,6 +116,25 @@ def test_808_detection_only_with_its_flag(tmp_path, monkeypatch, capsys):
     assert bass == [False, False, True, True]
 
 
+@pytest.mark.parametrize("flags, on", [
+    ([], True), (["--no-match-snares"], False), (["--mode", "beats"], False), (["--mode", "beats", "--match-snares"], True),
+])
+def test_match_snares_is_on_in_auto_spikes_mode_only(tmp_path, monkeypatch, capsys, flags, on):
+    from src import drum_hits
+
+    seen = []
+    real = drum_hits.classify
+    monkeypatch.setattr(drum_hits, "classify", lambda *a, **k: seen.append(k) or real(*a, **k))
+    _, rows = _run(tmp_path, monkeypatch, capsys, *flags)
+    assert [bool(k.get("snares_by_match")) for k in seen] == [on]
+    if "--mode" not in flags:
+        assert rows["match-snares"] == str(on)
+
+
+def test_no_match_snares_row_without_hits(tmp_path, monkeypatch, capsys):
+    assert "match-snares" not in _run(tmp_path, monkeypatch, capsys, "--hits", "off")[1]
+
+
 def test_saved_auto_preset_reloads_to_the_same_run(tmp_path, monkeypatch, capsys):
     out = tmp_path / "p.yaml"
     seen, _ = _run(tmp_path, monkeypatch, capsys, "--save-preset", str(out))

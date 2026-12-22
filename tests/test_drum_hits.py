@@ -351,7 +351,7 @@ def _fake_run(monkeypatch, tmp_path, extra=None):
                 **(extra or {})}
 
     monkeypatch.setattr(cli, "analyze_beats", fake)
-    monkeypatch.setattr(dh, "classify", lambda y, sr, y_bass=None: seen.update(y_bass=y_bass) or FAKE)
+    monkeypatch.setattr(dh, "classify", lambda y, sr, y_bass=None, **k: seen.update(y_bass=y_bass) or FAKE)
     return seen
 
 
