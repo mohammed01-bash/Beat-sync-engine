@@ -90,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Drop candidate cuts (drop-start hard cuts included) whose peak "
                              "level (max |sample| within +/-30 ms, dBFS; debug 'Level(dB)') is "
                              f"below this value. Default: {DEFAULT_MIN_LEVEL_DB} in spikes/drops "
-                             f"modes ({AUTO_SPIKES_MIN_LEVEL_DB:g} with --auto in spikes mode); "
+                             f"modes ({AUTO_SPIKES_MIN_LEVEL_DB:g} or lower, per song, with --auto in spikes mode); "
                              "off in beats mode, which gates only when it is passed. Passing "
                              "it explicitly makes drops mode check every beat outside drops.")
     parser.add_argument("--min-bass", type=float, default=0.0,
@@ -279,6 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--auto", action=argparse.BooleanOptionalAction, default=False,
                         help="Cut on every real kick/snare hit: --mode spikes --analyze-on drums --hits "
                              f"kick,snare --min-interval 0 --min-level-db {AUTO_SPIKES_MIN_LEVEL_DB:g} "
+                             "(lower, down to -12, when the song's own kicks and snares are quieter) "
                              "--snap-to-onset 40 --lead-frames 2 --match-snares; no beat grid, no spacing. With --mode "
                              "beats it cuts on the beat grid instead: --beat-tracker beatthis, "
                              "--gate-source drums, --density auto, --hits kick,snare --subdivide 4, snap "
@@ -623,6 +624,27 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         # Neural trackers listen to the mix (or the chosen stem, like the analyzer).
         beats = beat_tracking.track(analysis_audio or args.audio, tracker)
 
+    # The drum hits come before --auto: its level limit is measured on the song's own kicks and snares.
+    cut_808 = args.cut_808 and args.mode == "spikes" and "kick" in (args.hit_types or [])
+    hits = None
+    if args.hit_types:
+        import librosa
+
+        from src.drum_hits import classify
+
+        y_dr, sr_dr = librosa.load(stems["drums"], sr=None, mono=True)
+        # --detect-808: 808 kicks live in the bass stem (src.drum_hits.add_808).
+        if args.cut_808 and not cut_808:
+            log("Note: --cut-808 only applies in spikes mode with kick hits; ignored.")
+        if args.intro_beats and not cut_808:
+            log("Note: --intro-beats needs --cut-808 in spikes mode; ignored.")
+        use_808 = args.detect_808 and not cut_808 and stems.get("bass")
+        y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0] if use_808 else None
+        match = {"snares_by_match": True} if args.match_snares else {}
+        if args.strict_snares:
+            match["strict_snares"] = True
+        hits = classify(y_dr, sr_dr, y_bass, **match)
+
     auto = None
     if args.auto:
         from src.auto_settings import choose, format_table
@@ -632,7 +654,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
                       user_values={d: getattr(args, d) for d in user_set if hasattr(args, d)}, beats=beats,
                       analysis_audio=analysis_audio,
                       adaptive={"gate": args.gate, "density": args.density, "mode": args.mode,
-                                "hits": bool(getattr(args, "hit_types", None))})
+                                "hits": bool(getattr(args, "hit_types", None))},
+                      drum_hits=hits if args.analyze_on == args.gate_source == "drums" else None)
         auto.choices[:0] = fixed
         log(format_table(auto))
         args = argparse.Namespace(**{**vars(args), **auto.values()})
@@ -648,25 +671,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
     if args.gate_source == "drums":
         kwargs.update(gate_audio=stems["drums"], gate_source="drums")
     ringing_808 = None
-    if getattr(args, "hit_types", None):
-        import librosa
-
-        from src.drum_hits import classify
-
-        y_dr, sr_dr = librosa.load(stems["drums"], sr=None, mono=True)
-        # --detect-808: 808 kicks live in the bass stem (src.drum_hits.add_808).
-        cut_808 = args.cut_808 and args.mode == "spikes" and "kick" in args.hit_types
-        if args.cut_808 and not cut_808:
-            log("Note: --cut-808 only applies in spikes mode with kick hits; ignored.")
-        if args.intro_beats and not cut_808:
-            log("Note: --intro-beats needs --cut-808 in spikes mode; ignored.")
-        use_808 = args.detect_808 and not cut_808 and stems.get("bass")
-        y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0] if use_808 else None
-        match = {"snares_by_match": True} if args.match_snares else {}
-        if args.strict_snares:
-            match["strict_snares"] = True
-        kwargs.update(drum_hits=classify(y_dr, sr_dr, y_bass, **match), hit_types=args.hit_types,
-                      hit_percentiles=args.hit_percentiles,
+    if hits is not None:
+        kwargs.update(drum_hits=hits, hit_types=args.hit_types, hit_percentiles=args.hit_percentiles,
                       hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)
         if cut_808:
             from src.drum_hits import attacks_808, drop_ringing_808, low_onsets

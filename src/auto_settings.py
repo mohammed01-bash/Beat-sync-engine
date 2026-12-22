@@ -63,7 +63,31 @@ def best_tracker() -> tuple[str, str]:
 
 AUTO_SNAP_MS = 40.0
 AUTO_LEAD_FRAMES = 2
-AUTO_SPIKES_MIN_LEVEL_DB = -5.0  # --auto in spikes mode: level gate on the drums stem
+AUTO_SPIKES_MIN_LEVEL_DB = -5.0  # --auto in spikes mode: highest level gate on the drums stem
+# Songs whose drums stem has one much louder spike sit lower as a whole: the gate follows the level of
+# their own kicks and snares (SONG_LIMIT_REPORT.md).
+SONG_LEVEL_PERCENTILE = 90.0  # the song's loud kicks/snares
+SONG_LEVEL_DROP_DB = 4.0  # a cut may be this much quieter than them
+SONG_LEVEL_FLOOR_DB = -12.0  # never lower: below this the stem holds mostly bleed
+
+
+def song_level_limit(levels) -> tuple[float, str]:
+    """``(limit, why)``: the level gate for a song from the levels (dBFS) of its own kick/snare hits.
+
+    ``min(-5, P90 - 4)``, never below -12 dB. Without hits: -5.
+    """
+    levels = np.asarray(levels, float)
+    top = AUTO_SPIKES_MIN_LEVEL_DB
+    if levels.size == 0:
+        return top, f"no kick/snare hits to measure: standard {top:g}"
+    p90 = float(np.percentile(levels, SONG_LEVEL_PERCENTILE))
+    loud = f"loud kicks/snares (P{SONG_LEVEL_PERCENTILE:g} of {levels.size}) at {p90:.1f} dB"
+    own = p90 - SONG_LEVEL_DROP_DB
+    if own >= top:
+        return top, f"{loud}: standard {top:g}"
+    if own < SONG_LEVEL_FLOOR_DB:
+        return SONG_LEVEL_FLOOR_DB, f"{loud}: lowest limit allowed is {SONG_LEVEL_FLOOR_DB:g}"
+    return round(own, 2), f"{loud}, quieter than usual: {SONG_LEVEL_DROP_DB:g} dB below them instead of {top:g}"
 
 
 def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict | None = None,
@@ -157,7 +181,8 @@ def half_double_check(beat_times: np.ndarray, onset_norm: np.ndarray, sr: int, b
 def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = frozenset(),
            user_values: dict | None = None, beats: dict | None = None,
            tracker: tuple[str, str | None] | None = None,
-           analysis_audio: str | None = None, adaptive: dict | None = None) -> AutoResult:
+           analysis_audio: str | None = None, adaptive: dict | None = None,
+           drum_hits: dict | None = None) -> AutoResult:
     """Analyze ``audio_path`` and choose settings for ``style``.
 
     ``user_set`` holds dest names set explicitly (command line or preset):
@@ -172,7 +197,11 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
     ``gate`` and ``density``: ``density="auto"`` forces beats mode and spacing
     for its sub points, ``gate="relative"`` leaves ``min_level_db`` unset
     (the percentile gate replaces it). ``adaptive["mode"] == "spikes"`` (plain
-    --auto) fixes spikes mode, the ``AUTO_SPIKES_MIN_LEVEL_DB`` gate and no spacing.
+    --auto) fixes spikes mode, no spacing and the level gate: ``song_level_limit``
+    of the onset peaks that carry a kick or snare of ``drum_hits`` (the
+    classified drums stem), or ``AUTO_SPIKES_MIN_LEVEL_DB`` without
+    ``drum_hits``, which the caller leaves out when the drums stem is not what
+    is analyzed and gated.
     """
     adaptive = adaptive or {}
     if style not in STYLES:
@@ -253,9 +282,14 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
         kind = "beats" if sub == 1 or effective_mode != "beats" else f"1/{sub}-beat points"
     levels = aa._peak_levels_db(y, sr, times) if len(times) else np.zeros(0)
     if plain_spikes:
-        n = int(np.sum(levels >= AUTO_SPIKES_MIN_LEVEL_DB))
-        add("min_level_db", AUTO_SPIKES_MIN_LEVEL_DB,
-            f"only loud hits; {n} of {levels.size} {kind} reach {AUTO_SPIKES_MIN_LEVEL_DB:g} dBFS")
+        limit, limit_why = AUTO_SPIKES_MIN_LEVEL_DB, "only loud hits"
+        if drum_hits is not None:
+            # Same times and levels as the gate itself compares.
+            ks = np.array([t for t, k in zip(drum_hits["times"], drum_hits["types"]) if k & {"kick", "snare"}])
+            on_hit = [ks.size > 0 and np.min(np.abs(ks - t)) <= AUTO_SNAP_MS / 1000.0 + 1e-9 for t in times]
+            limit, limit_why = song_level_limit(levels[np.array(on_hit, bool)])
+        n = int(np.sum(levels >= limit))
+        add("min_level_db", limit, f"{limit_why}; {n} of {levels.size} {kind} reach {limit:g} dBFS")
     elif adaptive.get("hits"):
         add("min_level_db", None, "--hits: drum-type hits pick the cuts, no level gate")
     elif adaptive.get("gate") == "relative":
