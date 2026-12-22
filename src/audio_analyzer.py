@@ -494,7 +494,7 @@ def _add_808_attacks(cands: list[_Candidate], new: list[_Candidate], attacks: li
     """``--cut-808``: struck 808s of the bass stem become candidates with a kick hit of their own.
 
     ``new`` holds one candidate per ``attacks`` entry; the ones added go to
-    ``cands`` with the attack's level (under ``level_gate``: ``quiet``). An
+    ``cands`` with the attack's level; one under ``level_gate`` is left out. An
     attack just after or together with one of the loud drum hits ``taken``
     (from ``AFTER_KICK_SECONDS`` before it to ``MERGE_SECONDS`` after it) is
     the low end of that hit, which has its cut already. Returns the hits with
@@ -511,7 +511,8 @@ def _add_808_attacks(cands: list[_Candidate], new: list[_Candidate], attacks: li
             continue
         c.level_db = a["level_db"]
         if c.level_db < level_gate:
-            c.reason, a["decision"] = "quiet", "808, too quiet"
+            a["decision"] = "808, too quiet"  # not a hit either: a loud hat nearby must not take its kick
+            continue
         cands.append(c)
         added.append(c.time)
     if not added:

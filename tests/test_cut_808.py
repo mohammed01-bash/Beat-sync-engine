@@ -95,6 +95,18 @@ def test_quiet_808s_do_not_pass_the_level_limit(tmp_path):
     assert "808, too quiet" in [a["decision"] for a in r["attacks_808"]]
 
 
+def test_a_loud_hat_does_not_take_a_quiet_808s_kick(tmp_path):
+    path, rng = str(tmp_path / "d.wav"), np.random.default_rng(1)
+    y, hat = _drums([1.0, 3.0]), _hat(rng)
+    y[int(2.13 * SR):int(2.13 * SR) + hat.size] += (0.9 * hat / np.abs(hat).max()).astype(np.float32)
+    sf.write(path, y, SR, subtype="FLOAT")
+    bass = _bass([(2.13, _note([50, 50], 0.5))], gain=0.4)
+    r = analyze_beats(path, mode="spikes", min_level_db=-5.0, min_interval=0.0, drum_hits=dh.classify(y, SR),
+                      hit_types=["kick", "snare"], debug=True, attacks_808=dh.attacks_808(bass, SR))
+    hat_row = min(r["debug"], key=lambda d: abs(d["time"] - 2.13))
+    assert hat_row["hit"] == "H" and hat_row["level_db"] > -5.0 and not hat_row["kept"]
+
+
 def test_cli_flag_is_opt_in_and_only_for_spikes(tmp_path, monkeypatch, capsys):
     from src.ai import stems
 
