@@ -21,6 +21,7 @@ from src.audio_analyzer import (
     analyze_beats,
 )
 from src.ai.stems import DEFAULT_STEMS_DIR
+from src.auto_settings import AUTO_SPIKES_MIN_LEVEL_DB
 from src.click_track import write_click_track
 from src.marker_export import export_markers, parse_timecode
 from src.video_builder import (
@@ -33,8 +34,10 @@ from src.video_builder import (
 
 # Options never read from or written to a preset (the preset machinery itself).
 PRESET_META_KEYS = ("help", "preset", "save_preset")
-# What --auto turns on unless the user (command line or preset) set it.
-AUTO_DEFAULTS = {"hits": "kick,snare", "subdivide": 4}
+# What --auto turns on unless the user (command line or preset) set it. The mode itself is
+# resolved by ``auto_mode``; the rest of the spikes set is in ``auto_settings.adaptive_choices``.
+AUTO_DEFAULTS = {"hits": "kick,snare"}
+AUTO_GRID_DEFAULTS = {"subdivide": 4}  # only on the beat grid (--auto --mode beats)
 HITS_OFF = ("off", "none")
 AUTO_DESTS = ("mode", "start_bpm", "min_level_db", "min_interval", "beat_step")
 # Per-run inputs/outputs: a preset may set them, but --save-preset leaves them out
@@ -80,13 +83,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-interval", type=float, default=None,
                         help="Minimum segment length in seconds, applied exactly as given "
                              "(any value >= 0, including 0). Default: 0.0 in beats/spikes mode; "
-                             "in drops mode 0.25 outside drops and 0.12 inside. --auto derives it "
-                             "from the beat period unless you set it (--min-interval 0 = no spacing).")
+                             "in drops mode 0.25 outside drops and 0.12 inside. --auto uses 0 in "
+                             "spikes mode and derives it from the beat period in beats mode, unless "
+                             "you set it (--min-interval 0 = no spacing).")
     parser.add_argument("--min-level-db", type=float, default=None,
                         help="Drop candidate cuts (drop-start hard cuts included) whose peak "
                              "level (max |sample| within +/-30 ms, dBFS; debug 'Level(dB)') is "
                              f"below this value. Default: {DEFAULT_MIN_LEVEL_DB} in spikes/drops "
-                             "modes; off in beats mode, which gates only when it is passed. Passing "
+                             f"modes ({AUTO_SPIKES_MIN_LEVEL_DB:g} with --auto in spikes mode); "
+                             "off in beats mode, which gates only when it is passed. Passing "
                              "it explicitly makes drops mode check every beat outside drops.")
     parser.add_argument("--min-bass", type=float, default=0.0,
                         help="spikes/drops modes: drop candidates whose normalized 20-150 Hz "
@@ -165,10 +170,13 @@ def build_parser() -> argparse.ArgumentParser:
                              "--beat-offset and --lead-frames apply as usual. LIST: kick, snare, hat, "
                              "all, or a comma list such as kick,snare. --debug adds a 'Hit' column "
                              "(K, S, H, K+S, ...) and per-type counts; --click uses a different pitch "
-                             "per type. 808 kicks (Demucs puts them in the bass stem) count as kicks: "
-                             "debug 'K808' and an '808' line. With --auto it replaces the relative "
-                             "gate. 'off' or 'none' "
+                             "per type. In spikes mode the candidates are the loud onsets instead of "
+                             "grid points. With --auto it replaces the relative gate. 'off' or 'none' "
                              "disables it (default: off; with --auto: kick,snare).")
+    parser.add_argument("--detect-808", action=argparse.BooleanOptionalAction, default=False,
+                        help="--hits: also count 808 kicks, which Demucs puts in the bass stem, as kicks, "
+                             "and drop drums-stem kicks that are only 808 bleed; debug 'K808' and an "
+                             "'808' line (default: off in every mode, --auto included).")
     parser.add_argument("--hit-strength-percentile", metavar="P|TYPE=P,...", default=None,
                         help="--hits: drop weak hits, below this percentile (0-100) of their type's "
                              "band level in the song; one number for every type or per type, e.g. "
@@ -246,16 +254,21 @@ def build_parser() -> argparse.ArgumentParser:
     ai.add_argument("--vocal-shift-max", type=float, default=0.08,
                     help="--avoid-vocals: farthest a cut may move, seconds (default: 0.08).")
     parser.add_argument("--auto", action=argparse.BooleanOptionalAction, default=False,
-                        help="Adaptive cuts: --beat-tracker beatthis, --gate-source drums, --gate "
-                             "relative, --density auto, --snap-to-onset 40, --lead-frames 2; then "
-                             "analyze the song for --mode, --start-bpm (with a half/double tempo "
-                             "check), --min-interval (from the beat period) and --beat-step for "
-                             "--style (--min-level-db too when the gate is absolute); prints a table "
-                             "of the values and why. Also defaults to --hits kick,snare --subdivide 4. "
-                             "Options you pass, or that a preset sets, are never changed.")
+                        help="Cut on every real kick/snare hit: --mode spikes --analyze-on drums --hits "
+                             f"kick,snare --min-interval 0 --min-level-db {AUTO_SPIKES_MIN_LEVEL_DB:g} "
+                             "--snap-to-onset 40 --lead-frames 2; no beat grid, no spacing. With --mode "
+                             "beats it cuts on the beat grid instead: --beat-tracker beatthis, "
+                             "--gate-source drums, --density auto, --hits kick,snare --subdivide 4, snap "
+                             "40, lead 2, and --start-bpm (with a half/double tempo check), "
+                             "--min-interval and --beat-step from the song and --style. Without --mode, "
+                             "an option that only works on the grid (--style, --subdivide 2+, "
+                             "--beat-step 2+, --density auto, --cut-on downbeats) also selects beats "
+                             "mode. Prints a table of the values and why. Options you pass, or that a "
+                             "preset sets, are never changed.")
     parser.add_argument("--style", choices=["fast", "medium", "smooth"], default="medium",
-                        help="--auto cut density: fast (spikes, dense), medium (every beat), "
-                             "smooth (every 2nd beat, longer shots) (default: medium).")
+                        help="--auto on the beat grid (selects --mode beats unless you set the mode): "
+                             "cut density, fast (dense), medium (every beat), smooth (every 2nd beat, "
+                             "longer shots) (default: medium).")
     ai.add_argument("--cut-on", choices=["beats", "downbeats"], default="beats",
                     help="beats mode: cut on every beat (default) or on downbeats only "
                          "(--beat-step then counts bars).")
@@ -330,10 +343,16 @@ def load_preset(path: str, parser: argparse.ArgumentParser) -> dict:
 
 
 def preset_values(args: argparse.Namespace, parser: argparse.ArgumentParser) -> dict:
-    """Options written by ``--save-preset``: tuning options in flag order, ``None`` left out."""
+    """Options written by ``--save-preset``: tuning options in flag order, ``None`` left out.
+
+    With ``--auto`` only the options that were chosen (command line, preset or
+    ``AUTO_DEFAULTS``) and the mode are written: a parser default saved next to
+    ``auto: true`` would count as the user's choice and switch --auto off for it.
+    """
     out = {}
+    chosen = set(getattr(args, "user_set", ())) | {"auto", "mode"} if getattr(args, "auto", False) else None
     for dest, action in _preset_actions(parser).items():
-        if dest in PRESET_RUN_KEYS:
+        if dest in PRESET_RUN_KEYS or (chosen is not None and dest not in chosen):
             continue
         value = getattr(args, dest, None)
         if value is not None:
@@ -357,6 +376,19 @@ def explicit_dests(argv: list[str]) -> set[str]:
     return set(vars(ns))
 
 
+def auto_mode(args: argparse.Namespace) -> str:
+    """The mode ``--auto`` uses: the user's, else ``spikes``.
+
+    An option the user set that only works on the beat grid selects ``beats``,
+    so it is never silently ignored.
+    """
+    if "mode" in args.user_set:
+        return args.mode
+    grid = {"style": True, "subdivide": args.subdivide > 1, "beat_step": args.beat_step > 1,
+            "density": args.density == "auto", "cut_on": args.cut_on == "downbeats"}
+    return "beats" if any(needs and dest in args.user_set for dest, needs in grid.items()) else "spikes"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if argv is None:
         argv = sys.argv[1:]
@@ -372,6 +404,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     # Options the user chose (command line or preset): --auto never changes them.
     args.user_set = frozenset(explicit_dests(argv)) | frozenset(preset)
+    if args.auto:
+        args.mode = auto_mode(args)
 
     if not args.audio:
         if args.save_preset:
@@ -397,8 +431,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.lead_frames < 0:
         parser.error("--lead-frames must be >= 0")
     if args.auto:
-        # --auto defaults: kick/snare hits on a 16th-note grid. Options the user set win.
-        for dest, value in AUTO_DEFAULTS.items():
+        # --auto defaults: kick/snare hits, off the grid (spikes). Options the user set win.
+        defaults = {**AUTO_DEFAULTS, **(AUTO_GRID_DEFAULTS if args.mode != "spikes" else {})}
+        for dest, value in defaults.items():
             if dest not in args.user_set:
                 setattr(args, dest, value)
                 args.user_set |= {dest}
@@ -547,7 +582,7 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
 
         user_set = getattr(args, "user_set", frozenset())
         fixed = adaptive_choices(user_set, {d: getattr(args, d) for d in user_set if hasattr(args, d)},
-                                 hits=bool(getattr(args, "hit_types", None)))
+                                 hits=bool(getattr(args, "hit_types", None)), mode=args.mode)
         args = argparse.Namespace(**{**vars(args), **{c.dest: c.value for c in fixed if not c.overridden}})
     stems = None
     if needs_stems(args):
@@ -573,7 +608,7 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         auto = choose(args.audio, args.style, user_set=user_set,
                       user_values={d: getattr(args, d) for d in user_set if hasattr(args, d)}, beats=beats,
                       analysis_audio=analysis_audio,
-                      adaptive={"gate": args.gate, "density": args.density,
+                      adaptive={"gate": args.gate, "density": args.density, "mode": args.mode,
                                 "hits": bool(getattr(args, "hit_types", None))})
         auto.choices[:0] = fixed
         log(format_table(auto))
@@ -595,8 +630,9 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         from src.drum_hits import classify
 
         y_dr, sr_dr = librosa.load(stems["drums"], sr=None, mono=True)
-        # 808 kicks live in the bass stem (src.drum_hits.add_808).
-        y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0] if stems.get("bass") else None
+        # --detect-808: 808 kicks live in the bass stem (src.drum_hits.add_808).
+        use_808 = args.detect_808 and stems.get("bass")
+        y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0] if use_808 else None
         kwargs.update(drum_hits=classify(y_dr, sr_dr, y_bass), hit_types=args.hit_types,
                       hit_percentiles=args.hit_percentiles,
                       hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)

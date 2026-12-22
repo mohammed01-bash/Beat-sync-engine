@@ -361,6 +361,8 @@ def test_cli_hits_classify_the_drums_stem(tmp_path, monkeypatch):
     st = str(tmp_path / "st")
     assert cli.main(["--audio", song, "--dry-run", "--hits", "kick,snare", "--stems-dir", st]) == 0
     assert seen["drum_hits"] is FAKE and seen["hit_types"] == ["kick", "snare"]
+    assert seen["y_bass"] is None  # no 808 detection unless asked for
+    assert cli.main(["--audio", song, "--dry-run", "--hits", "kick,snare", "--detect-808", "--stems-dir", st]) == 0
     assert seen["y_bass"] is not None  # the bass stem goes to the 808 detection
     assert seen["hit_window_ms"] == 40.0 and seen["hit_percentiles"]["snare"] == 0.0
     seen.clear()
@@ -378,19 +380,19 @@ def test_cli_auto_with_hits_replaces_the_relative_gate(tmp_path, monkeypatch):
                         lambda *a, **k: ([{"start": 0.0, "end": 8.0, "density": "sub"}], "librosa"))
     path, _ = _accent_track(tmp_path / "a.wav", seconds=8.0)
     st = str(tmp_path / "st")
-    assert cli.main(["--audio", path, "--dry-run", "--auto", "--hits", "kick", "--stems-dir", st]) == 0
+    assert cli.main(["--audio", path, "--dry-run", "--auto", "--mode", "beats", "--hits", "kick", "--stems-dir", st]) == 0
     assert seen["gate"] == "absolute" and seen["min_level_db"] is None and seen["hit_types"] == ["kick"]
     assert seen["lead_frames"] == 2 and seen["snap_to_onset"] == 40.0
     seen.clear()
-    assert cli.main(["--audio", path, "--dry-run", "--auto", "--hits", "kick", "--gate", "relative",
+    assert cli.main(["--audio", path, "--dry-run", "--auto", "--mode", "beats", "--hits", "kick", "--gate", "relative",
                      "--stems-dir", st]) == 0
     assert seen["gate"] == "relative"  # an explicit flag still wins
     seen.clear()
-    assert cli.main(["--audio", path, "--dry-run", "--auto", "--stems-dir", st]) == 0
+    assert cli.main(["--audio", path, "--dry-run", "--auto", "--mode", "beats", "--stems-dir", st]) == 0
     assert seen["gate"] == "absolute" and seen["hit_types"] == ["kick", "snare"]  # --auto default hits
     assert seen["subdivide"] == 4
     seen.clear()
-    assert cli.main(["--audio", path, "--dry-run", "--auto", "--hits", "off", "--stems-dir", st]) == 0
+    assert cli.main(["--audio", path, "--dry-run", "--auto", "--mode", "beats", "--hits", "off", "--stems-dir", st]) == 0
     assert seen["gate"] == "relative" and "hit_types" not in seen  # --hits off: relative gate
 
 

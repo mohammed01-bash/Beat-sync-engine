@@ -29,6 +29,7 @@ class AutoChoice:
     why: str
     user_value: object = None
     overridden: bool = False
+    shown: str | None = None  # table text when ``value`` alone would hide what is really used
 
 
 @dataclass
@@ -62,18 +63,21 @@ def best_tracker() -> tuple[str, str]:
 
 AUTO_SNAP_MS = 40.0
 AUTO_LEAD_FRAMES = 2
+AUTO_SPIKES_MIN_LEVEL_DB = -5.0  # --auto in spikes mode: level gate on the drums stem
 
 
 def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict | None = None,
-                     hits: bool = False) -> list[AutoChoice]:
+                     hits: bool = False, mode: str = "beats") -> list[AutoChoice]:
     """The fixed adaptive settings ``--auto`` turns on, as table rows.
 
     Beat This! tracker, drums-stem gate source, relative gate, section
     density, 40 ms onset snap and a 2-frame lead. Beat This! falls back to
     ``best_tracker`` and the drums stem to the mix when their optional
     packages are missing. With ``hits`` (the user passed --hits) the drum-type
-    filter replaces the relative gate. Options in ``user_set`` keep the
-    user's value.
+    filter replaces the relative gate. With ``mode="spikes"`` (plain
+    ``--auto``) the drums stem itself is analyzed, there is no relative gate
+    and no section density: every loud kick/snare gets its cut. Options in
+    ``user_set`` keep the user's value.
     """
     user_values = user_values or {}
     if available("beat_this.inference"):
@@ -85,12 +89,24 @@ def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict 
         source = ("drums", "Level/Onset from the Demucs drums stem: vocals and synths cannot pass")
     else:
         source = ("mix", "Demucs not installed (requirements-ai.txt): gate measured on the mix")
-    rows = [
-        ("beat_tracker", *tracker),
-        ("gate_source", *source),
-        ("gate", "absolute", "your --hits picks the cuts instead of the relative gate") if hits else
-        ("gate", "relative", "keep points above the song's own strength percentile, beats and sub points apart"),
-        ("density", "auto", "section energy picks every 2nd beat / beats / beats + sub points"),
+    if mode == "spikes":
+        on_drums = source[0] == "drums"
+        rows = [
+            ("beat_tracker", tracker[0], tracker[1] + " (tempo and Bar column; no cut comes from the grid)"),
+            ("analyze_on", source[0], "onsets of the Demucs drums stem are the candidates" if on_drums else source[1]),
+            ("gate_source", *source),
+            ("gate", "absolute", "one level limit (min-level-db), no percentile thinning"),
+            ("density", "off", "no beat grid to thin"),
+        ]
+    else:
+        rows = [
+            ("beat_tracker", *tracker),
+            ("gate_source", *source),
+            ("gate", "absolute", "your --hits picks the cuts instead of the relative gate") if hits else
+            ("gate", "relative", "keep points above the song's own strength percentile, beats and sub points apart"),
+            ("density", "auto", "section energy picks every 2nd beat / beats / beats + sub points"),
+        ]
+    rows += [
         ("snap_to_onset", AUTO_SNAP_MS, "move kept cuts to the strongest drum hit within +/-40 ms"),
         ("lead_frames", AUTO_LEAD_FRAMES, "new shot on screen 2 frames before the hit"),
     ]
@@ -152,7 +168,8 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
     no row, the tracker was chosen by the user). ``adaptive`` holds the effective
     ``gate`` and ``density``: ``density="auto"`` forces beats mode and spacing
     for its sub points, ``gate="relative"`` leaves ``min_level_db`` unset
-    (the percentile gate replaces it).
+    (the percentile gate replaces it). ``adaptive["mode"] == "spikes"`` (plain
+    --auto) fixes spikes mode, the ``AUTO_SPIKES_MIN_LEVEL_DB`` gate and no spacing.
     """
     adaptive = adaptive or {}
     if style not in STYLES:
@@ -203,7 +220,11 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
     density_auto = adaptive.get("density") == "auto"
     if density_auto:
         sub = max(sub, 2)
-    if density_auto:
+    plain_spikes = adaptive.get("mode") == "spikes"
+    if plain_spikes:
+        mode = "spikes"
+        mode_why = "cut on the drum hits themselves, not on the beat grid"
+    elif density_auto:
         mode = "beats"
         mode_why = "--density auto needs the beat grid (sub points in loud sections)"
     elif sub > 1:
@@ -228,7 +249,11 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
         times = aa._subdivide(beat_times, sub)[0] if effective_mode == "beats" else beat_times
         kind = "beats" if sub == 1 or effective_mode != "beats" else f"1/{sub}-beat points"
     levels = aa._peak_levels_db(y, sr, times) if len(times) else np.zeros(0)
-    if adaptive.get("hits"):
+    if plain_spikes:
+        n = int(np.sum(levels >= AUTO_SPIKES_MIN_LEVEL_DB))
+        add("min_level_db", AUTO_SPIKES_MIN_LEVEL_DB,
+            f"only loud hits; {n} of {levels.size} {kind} reach {AUTO_SPIKES_MIN_LEVEL_DB:g} dBFS")
+    elif adaptive.get("hits"):
         add("min_level_db", None, "--hits: drum-type hits pick the cuts, no level gate")
     elif adaptive.get("gate") == "relative":
         add("min_level_db", None, "--gate relative: the per-song strength percentile replaces the level gate")
@@ -241,7 +266,14 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
     else:
         add("min_level_db", None, f"no {kind} found: level gate left off")
 
-    if effective_mode == "drops":
+    level = result.choices[-1]
+    if level.value is None and effective_mode != "beats":  # analyze_beats falls back to its own gate
+        level.shown = f"{aa.DEFAULT_MIN_LEVEL_DB:g}"
+        level.why = f"{effective_mode} mode default; auto sets none ({level.why})"
+
+    if plain_spikes:
+        add("min_interval", 0.0, "every hit gets its cut, no spacing")
+    elif effective_mode == "drops":
         add("min_interval", None, "drops mode: section defaults (0.25 s outside, 0.12 s inside drops)")
     else:
         div = sub if effective_mode == "beats" else 1
@@ -259,7 +291,7 @@ def choose(audio_path: str, style: str = "medium", user_set: set | frozenset = f
 
 def format_table(result: AutoResult) -> str:
     """``Setting | Value | Why`` table; user-set rows say so."""
-    rows = [(c.dest.replace("_", "-"), "unset" if c.value is None else str(c.value),
+    rows = [(c.dest.replace("_", "-"), c.shown or ("unset" if c.value is None else str(c.value)),
              ("set by you (auto: " + c.why + ")") if c.overridden else c.why) for c in result.choices]
     w1 = max([len("Setting")] + [len(r[0]) for r in rows])
     w2 = max([len("Value")] + [len(r[1]) for r in rows])

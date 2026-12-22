@@ -7,6 +7,7 @@ madmom-beats: --beat-tracker madmom
 beatthis-beats: --beat-tracker beatthis
 madmom-preset-gates: --preset presets/why20sec.yaml --beat-tracker madmom
 drums-spikes: --mode spikes --analyze-on drums --min-level-db -10 --min-interval 0.15
-auto-medium: --auto
+auto: --auto
+auto-medium: --auto --style medium
 auto-fast: --auto --style fast
 auto-smooth: --auto --style smooth

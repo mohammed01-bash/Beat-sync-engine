@@ -40,38 +40,49 @@ writes the song's path relative to the export folder. Run `main.py --help` for t
 
 ### `--auto` defaults
 
-`--auto` turns on: Beat This! tracker, Demucs drums stem as the gate source, section density,
-40 ms onset snap, a 2-frame lead, and **`--hits kick,snare --subdivide 4`**. It also picks the mode,
-the tempo (with a half/double check), and a **minimum interval between cuts** derived from the beat
-period. It prints a table showing each value and the reason for it.
+Plain `--auto` cuts on every loud kick and snare of the song and ignores the beat grid: where there is
+a hit there is a cut, where there is none there is no cut. It is the same as
+
+```bash
+--auto --mode spikes --analyze-on drums --hits kick,snare --min-interval 0 --min-level-db -5 \
+       --snap-to-onset 40 --lead-frames 2
+```
+
+It prints a table showing each value, including the level limit really used, and the reason for it.
 
 Anything you set yourself, on the command line or in a preset, overrides the automatic value:
 
-- `--min-interval 0` turns off the automatic spacing (any value >= 0 is used as given).
-- `--hits off` turns off drum-hit cuts. `--hits kick` cuts on kicks only.
-- `--subdivide 2` uses an 8th-note grid instead of 16ths.
+- `--min-level-db -8` lets quieter hits through; `-3` keeps only the loudest.
+- `--hits kick` cuts on kicks only. `--hits off` cuts on every loud onset of the drums stem.
+- `--detect-808` also counts 808 kicks, which Demucs puts in the bass stem (off by default in every mode).
+
+**Beat-grid mode:** `--auto --mode beats` cuts on the tracked beats instead: Beat This! tracker, Demucs
+drums stem as the gate source, section density, `--hits kick,snare --subdivide 4`, 40 ms onset snap, a
+2-frame lead, and a tempo and minimum interval derived from the song. Options that only work on the grid
+(`--style`, `--subdivide 2` and up, `--beat-step 2` and up, `--density auto`, `--cut-on downbeats`) select
+it when you don't pass `--mode`.
 
 ## How it works
 
 1. **Demucs** (htdemucs) splits the song and keeps the **drums stem**. Stems are cached in `.cache/stems/`.
-2. **Beat This!** tracks beats and downbeats. The grid is subdivided into 16th notes so syncopated
-   kicks get a grid point too.
-3. Each onset in the drums stem is labelled **kick / snare / hat** from per-song relative band energy
-   (`src/drum_hits.py`). A grid point is kept only if it has its own kick or snare hit, with downbeats
-   taking priority over beats and beats over in-between points.
+2. Every onset of the drums stem is a candidate; the ones quieter than the level limit are dropped.
+   (With `--mode beats`, the candidates are the **Beat This!** beats subdivided into 16th notes.)
+3. Each onset is labelled **kick / snare / hat** from per-song relative band energy
+   (`src/drum_hits.py`). A candidate is kept only if it has its own kick or snare hit.
 4. Kept cuts snap to their hit and then move **2 frames earlier**, so the new shot is on screen when
    the hit lands. Cut frames are `round(t * fps)` from absolute time, so the timing never drifts.
 5. Clips are cut and joined with ffmpeg, reading from proxies cached in `.cache/proxies/`.
 
 ## Results
 
-Tested on 18 songs and rated by ear: most score **8-10/10**. Hand-tuned configs
+The beat-grid mode was tested on 18 songs and rated by ear: most score **8-10/10**. Hand-tuned configs
 rated perfect are in `presets/*_perfect.yaml`. `tests/test_baselines.py` pins their output.
 
 ## Known limitations
 
-- The section density filter can skip hits in quiet intros.
-- 808 kicks count only on a new attack: a held or gliding 808 gives no cut.
+- The level limit is one number for the whole song: hits in a quiet intro can fall below it.
+- 808 kicks get cuts only with `--detect-808`, and only on a new attack: a held or gliding 808 gives no cut.
+- In `--mode beats`, the section density filter can skip hits in quiet intros.
 - Claps that look like hi-hats in the drums stem (no mid band) stay hats.
 - Fast, soft rolls are missed.
 

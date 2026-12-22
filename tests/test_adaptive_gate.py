@@ -430,14 +430,14 @@ def test_cli_auto_turns_on_the_adaptive_set_and_explicit_flags_win(tmp_path, mon
                         lambda *a, **k: ([{"start": 0.0, "end": 8.0, "density": "sub"}], "librosa"))
     seen = _fake_analyze(monkeypatch)
     st = str(tmp_path / "st")
-    assert cli.main(["--audio", path, "--dry-run", "--auto", "--hits", "off", "--subdivide", "1",
+    assert cli.main(["--audio", path, "--dry-run", "--auto", "--mode", "beats", "--hits", "off", "--subdivide", "1",
                      "--stems-dir", st]) == 0
     assert seen["gate_audio"].endswith("drums.wav") and seen["gate"] == "relative"
     assert seen["snap_to_onset"] == 40.0 and seen["lead_frames"] == 2 and seen["beats"]["tracker"] == "beatthis"
     assert seen["density"] and seen["mode"] == "beats" and seen["min_level_db"] is None
     assert seen["beat_offset"] == 0.0
     seen.clear()
-    assert cli.main(["--audio", path, "--dry-run", "--auto", "--hits", "off", "--stems-dir", st, "--lead-frames", "3",
+    assert cli.main(["--audio", path, "--dry-run", "--auto", "--mode", "beats", "--hits", "off", "--stems-dir", st, "--lead-frames", "3",
                      "--beat-offset", "-0.02", "--gate-source", "mix", "--snap-to-onset", "0"]) == 0
     assert seen["lead_frames"] == 3 and seen["beat_offset"] == -0.02 and seen["snap_to_onset"] == 0.0
     assert "gate_audio" not in seen and seen["gate"] == "relative"
