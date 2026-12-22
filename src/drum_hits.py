@@ -754,3 +754,57 @@ def steady_hits(times, levels, plain, cut_times, duration: float, level_gate: fl
                 used |= set(series)
                 out.append(series)
     return sorted(out)
+
+
+# ---- --skip-doubles: one cut for two hits that are felt as one -----------------------------------------
+DOUBLES = ("pickup", "repeat")
+DOUBLE_SECONDS = 0.2  # a pickup kick is at most this long before its snare; cuts closer than this can be a roll
+REPEAT_MAX_SECONDS = 0.32  # a repeated kick comes DOUBLE_SECONDS to this long after the first one
+ROLL_CUTS = 3  # this many cuts less than DOUBLE_SECONDS apart are a roll
+
+
+def parse_doubles(text) -> list[str]:
+    """``"pickup"``, ``"repeat"`` or ``"pickup,repeat"`` -> list in that order (``None``/``off``: empty)."""
+    parts = [p.strip().lower() for p in str(text or "").split(",") if p.strip()]
+    if parts in ([], ["off"]):
+        return []
+    bad = [p for p in parts if p not in DOUBLES]
+    if bad:
+        raise ValueError(f"unknown value {bad[0]!r} (use pickup, repeat or pickup,repeat)")
+    return [d for d in DOUBLES if d in parts]
+
+
+def doubled_kicks(times, labels, which) -> dict[int, str]:
+    """Cuts ``--skip-doubles`` drops: ``{index: "pickup" or "repeat"}``.
+
+    ``times`` are the hit times of the cuts in order, ``labels`` their drum
+    types. *pickup*: a kick without a snare, at most ``DOUBLE_SECONDS`` before
+    a snare, with no other cut that close to either. *repeat*: a kick without a
+    snare ``DOUBLE_SECONDS`` to ``REPEAT_MAX_SECONDS`` after the cut before it,
+    when that one is a kick too and stays. ``ROLL_CUTS`` or more cuts less than
+    ``DOUBLE_SECONDS`` apart are a roll: none of them is ever dropped.
+    """
+    t = np.asarray(times, float)
+    eps = 1e-6
+    roll: set[int] = set()
+    start = 0
+    for i in range(1, t.size + 1):
+        if i == t.size or t[i] - t[i - 1] >= DOUBLE_SECONDS - eps:
+            if i - start >= ROLL_CUTS:
+                roll |= set(range(start, i))
+            start = i
+    kick = [("kick" in k and "snare" not in k) for k in labels]
+    out: dict[int, str] = {}
+    if "pickup" in which:
+        for i in range(t.size - 1):
+            alone = (i == 0 or t[i] - t[i - 1] > DOUBLE_SECONDS + eps) and \
+                (i + 2 >= t.size or t[i + 2] - t[i + 1] > DOUBLE_SECONDS + eps)
+            if i not in roll and kick[i] and "snare" in labels[i + 1] and alone and t[i + 1] - t[i] <= DOUBLE_SECONDS + eps:
+                out[i] = "pickup"
+    if "repeat" in which:
+        left = [i for i in range(t.size) if i not in out]
+        for a, i in zip(left, left[1:]):
+            if a not in out and i not in roll and kick[i] and "kick" in labels[a] \
+                    and DOUBLE_SECONDS - eps <= t[i] - t[a] <= REPEAT_MAX_SECONDS + eps:
+                out[i] = "repeat"
+    return out

@@ -202,6 +202,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "more apart and clearly louder than the hits around them, up to 5 dB under the level "
                              "limit (debug 'yes (steady)'). Only real hits, never an empty step (default: off; on "
                              "with --auto in spikes mode, --no-steady-hits turns it off).")
+    parser.add_argument("--skip-doubles", metavar="KIND[,KIND]", default=None,
+                        help="--hits: drop one cut of a double hit. pickup: a kick up to 0.2 s before a snare, with "
+                             "no other cut that close (the snare stays). repeat: a kick 0.2-0.32 s after another "
+                             "kick, without a snare on it (the first stays). Runs of 3 or more cuts less than 0.2 s "
+                             "apart are rolls and never touched. pickup, repeat or pickup,repeat (default: off, "
+                             "--auto included).")
     parser.add_argument("--strict-snares", action=argparse.BooleanOptionalAction, default=False,
                         help="--hits, experimental: a hit labelled only snare that is clearly closer to the "
                              "song's hats than to its kick+snare backbeat counts as a hat even in songs whose "
@@ -475,6 +481,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.hit_percentiles = parse_strength_percentiles(args.hit_strength_percentile)
     except ValueError as exc:
         parser.error(f"--hits: {exc}" if "--hit-strength" not in str(exc) else str(exc))
+    from src.drum_hits import parse_doubles
+
+    try:
+        args.skip_doubles = ",".join(parse_doubles(args.skip_doubles)) or None
+    except ValueError as exc:
+        parser.error(f"--skip-doubles: {exc}")
     if not (math.isfinite(args.snap_to_onset) and args.snap_to_onset >= 0):
         parser.error("--snap-to-onset must be a number of milliseconds >= 0")
     if args.min_interval is not None and args.min_interval < 0:
@@ -676,12 +688,16 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         kwargs["snap_audio"] = stems["drums"]
     if args.gate_source == "drums":
         kwargs.update(gate_audio=stems["drums"], gate_source="drums")
+    if args.skip_doubles and hits is None:
+        log("Note: --skip-doubles needs --hits; ignored.")
     ringing_808 = None
     if hits is not None:
         kwargs.update(drum_hits=hits, hit_types=args.hit_types, hit_percentiles=args.hit_percentiles,
                       hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)
         if args.steady_hits:
             kwargs["steady_hits"] = True
+        if args.skip_doubles:
+            kwargs["skip_doubles"] = args.skip_doubles.split(",")
         if cut_808:
             from src.drum_hits import attacks_808, drop_ringing_808, low_onsets
 

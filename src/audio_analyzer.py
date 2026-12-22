@@ -995,6 +995,7 @@ def analyze_beats(
     hit_window_ms: float = DEFAULT_HIT_WINDOW_MS,
     attacks_808: list[dict] | None = None,
     steady_hits: bool = False,
+    skip_doubles: list[str] | None = None,
     intro_onsets: list[dict] | None = None,
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
@@ -1148,6 +1149,10 @@ def analyze_beats(
             without a kick/snare label get cuts (``src.drum_hits.steady_hits``;
             debug reason ``steady``); the result then gains ``steady_hits``
             (the hit times of each series). ``False`` changes nothing.
+        skip_doubles: with ``hit_types`` only: ``"pickup"`` and/or
+            ``"repeat"``, the double kicks to drop after all other gates
+            (``src.drum_hits.doubled_kicks``; debug reasons ``pickup`` and
+            ``repeat``). ``None`` changes nothing.
         intro_onsets: ``src.drum_hits.low_onsets`` of the full mix; with
             ``attacks_808`` only. When the song's first cut is an 808, the
             onsets that carry the beat before it (``src.drum_hits.intro_beats``)
@@ -1387,6 +1392,15 @@ def analyze_beats(
             if series:
                 extra["steady_hits"] = series
         _space_hit_cuts(cands, duration, beat_offset, hit_all_s)
+        if skip_doubles:
+            from src.drum_hits import doubled_kicks
+
+            kept = sorted((c for c in cands if c.reason is None), key=lambda c: hit_all_t[c.hit_index])
+            names = {"K": "kick", "S": "snare", "H": "hat"}
+            # The label the --debug table shows: every type within the hit window.
+            labels = [{names[p[0]] for p in c.hit.upper().split("+") if p[:1] in names} for c in kept]
+            for i, why in doubled_kicks([hit_all_t[c.hit_index] for c in kept], labels, skip_doubles).items():
+                kept[i].reason = why
         cut_points = [0.0] + sorted(round(c.cut_time, 6) for c in cands if c.reason is None) + [round(duration, 6)]
     else:
         cut_points = _space_cuts(cands, duration, beat_offset)
