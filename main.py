@@ -177,6 +177,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="--hits: also count 808 kicks, which Demucs puts in the bass stem, as kicks, "
                              "and drop drums-stem kicks that are only 808 bleed; debug 'K808' and an "
                              "'808' line (default: off in every mode, --auto included).")
+    parser.add_argument("--cut-808", action=argparse.BooleanOptionalAction, default=False,
+                        help="spikes mode with --hits, experimental: every struck 808 of the bass stem (a new "
+                             "attack, not a slide or a swell of the held note) gets its own cut at its own time, "
+                             "unless a loud drum hit is already there. --min-level-db applies to its level in the "
+                             "bass stem. --debug lists every 808 candidate with the decision. Replaces "
+                             "--detect-808 (default: off, --auto included).")
     parser.add_argument("--match-snares", action=argparse.BooleanOptionalAction, default=False,
                         help="--hits: relabel a hat or untyped hit as snare when its spectrum "
                              "clearly matches the song's own snares/claps better than its hats and kicks "
@@ -641,7 +647,10 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
 
         y_dr, sr_dr = librosa.load(stems["drums"], sr=None, mono=True)
         # --detect-808: 808 kicks live in the bass stem (src.drum_hits.add_808).
-        use_808 = args.detect_808 and stems.get("bass")
+        cut_808 = args.cut_808 and args.mode == "spikes" and "kick" in args.hit_types
+        if args.cut_808 and not cut_808:
+            log("Note: --cut-808 only applies in spikes mode with kick hits; ignored.")
+        use_808 = args.detect_808 and not cut_808 and stems.get("bass")
         y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0] if use_808 else None
         match = {"snares_by_match": True} if args.match_snares else {}
         if args.strict_snares:
@@ -649,6 +658,10 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         kwargs.update(drum_hits=classify(y_dr, sr_dr, y_bass, **match), hit_types=args.hit_types,
                       hit_percentiles=args.hit_percentiles,
                       hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)
+        if cut_808:
+            from src.drum_hits import attacks_808
+
+            kwargs["attacks_808"] = attacks_808(*librosa.load(stems["bass"], sr=None, mono=True))
     density_method = None
     if args.density == "auto":
         if args.mode == "beats":
@@ -716,6 +729,13 @@ def adaptive_summary(analysis: dict) -> list[str]:
             k = hits["k808"]
             lines.append(f"808 (bass stem): {k['onsets']} kick onsets marked 808 ({k['added']} new), "
                          f"{k['bleed']} drums-stem kicks dropped as 808 bleed; cuts on 808 kicks {k['cuts']}")
+    if "attacks_808" in analysis:
+        rows = analysis["attacks_808"]
+        lines.append(f"808 candidates (bass stem): {len(rows)}, struck "
+                     f"{sum(a['decision'].startswith('808') for a in rows)}")
+        lines.append(f"{'Attack':>9} | {'Level(dB)':>9} | {'Click(dB)':>9} | {'Low(dB)':>7} | Decision")
+        lines += [f"{a['time']:9.3f} | {a['level_db']:9.2f} | {a['click_db']:9.1f} | {a['low_db']:7.1f} | {a['decision']}"
+                  for a in rows]
     if analysis.get("lead_frames"):
         lines.append(f"Lead: cuts placed {analysis['lead_frames']} frame(s) at {analysis['fps']:g} fps "
                      f"before the hit (Time is final)")

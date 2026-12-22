@@ -489,6 +489,49 @@ def _revive_matched(cands: list[_Candidate], hits: dict, hit_levels: np.ndarray,
                 c.reason = None
 
 
+def _add_808_attacks(cands: list[_Candidate], new: list[_Candidate], attacks: list[dict], hits: dict,
+                     taken: np.ndarray, level_gate: float) -> dict:
+    """``--cut-808``: struck 808s of the bass stem become candidates with a kick hit of their own.
+
+    ``new`` holds one candidate per ``attacks`` entry; the ones added go to
+    ``cands`` with the attack's level (under ``level_gate``: ``quiet``). An
+    attack just after or together with one of the loud drum hits ``taken``
+    (from ``AFTER_KICK_SECONDS`` before it to ``MERGE_SECONDS`` after it) is
+    the low end of that hit, which has its cut already. Returns the hits with
+    the new kicks (``k808``); each attack's ``decision`` is completed in place.
+    """
+    from src.drum_hits import AFTER_KICK_SECONDS, MERGE_SECONDS
+
+    added = []
+    for c, a in zip(new, attacks):
+        if a["decision"] != "808":
+            continue
+        if np.any((taken >= c.time - AFTER_KICK_SECONDS - 1e-9) & (taken <= c.time + MERGE_SECONDS + 1e-9)):
+            a["decision"] = "808 under a drum hit"
+            continue
+        c.level_db = a["level_db"]
+        if c.level_db < level_gate:
+            c.reason, a["decision"] = "quiet", "808, too quiet"
+        cands.append(c)
+        added.append(c.time)
+    if not added:
+        return hits
+    cands.sort(key=lambda c: c.time)
+    n, m = len(hits["times"]), len(added)
+    times = np.concatenate([np.asarray(hits["times"], float), added])
+    order = np.argsort(times, kind="stable")
+    out = {**hits, "times": times[order], "types": [([*hits["types"], *([{"kick"}] * m)])[i] for i in order],
+           "strengths": np.concatenate([np.asarray(hits["strengths"], float), np.ones(m)])[order],
+           "type_strength": {k: np.concatenate([np.asarray(v, float), np.full(m, 0.0 if k == "kick" else -120.0)])[order]
+                             for k, v in hits["type_strength"].items()},
+           "k808": np.concatenate([np.asarray(hits.get("k808", np.zeros(n)), bool), np.ones(m, bool)])[order],
+           "added_808": int(hits.get("added_808", 0)) + m}
+    if hits.get("matched"):  # follow the hits to their new positions
+        at = {int(old): k for k, old in enumerate(order)}
+        out["matched"] = {at[i]: [at[j] for j in js] for i, js in hits["matched"].items()}
+    return out
+
+
 def _hit_rank(c: _Candidate) -> int:
     """--hits priority: downbeats (and drop-start hard cuts) 0, other beats 1, inserted sub points 2."""
     return 0 if (c.downbeat or c.hard) else (1 if c.sub == 0 else 2)
@@ -914,6 +957,7 @@ def analyze_beats(
     hit_types: list[str] | None = None,
     hit_percentiles: dict | None = None,
     hit_window_ms: float = DEFAULT_HIT_WINDOW_MS,
+    attacks_808: list[dict] | None = None,
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
 
@@ -1057,6 +1101,10 @@ def analyze_beats(
             ``None`` (default) changes nothing.
         hit_percentiles: ``{type: 0-100}`` (default ``0`` each).
         hit_window_ms: ``> 0`` (default ``40``).
+        attacks_808: ``src.drum_hits.attacks_808`` of the bass stem; ``spikes``
+            mode with ``kick`` in ``hit_types`` only. Struck 808s become
+            candidates of their own (``_add_808_attacks``); the result gains
+            ``attacks_808`` with the decision on each. ``None`` changes nothing.
 
     Returns:
         dict with ``bpm`` (float), ``duration`` (float, seconds),
@@ -1259,6 +1307,16 @@ def analyze_beats(
             raise ValueError("hit_types needs drum_hits (the classified drums stem)")
         from src.drum_hits import chosen_hits
 
+        if attacks_808 is not None and mode == "spikes" and "kick" in hit_types:
+            attacks_808 = [dict(a) for a in attacks_808]
+            y_level = y if y_gate is None else y_gate
+            loud = _peak_levels_db(y_level, sr, drum_hits["times"]) >= level_gate
+            chosen = np.array([bool(t & set(hit_types)) for t in drum_hits["types"]], bool)
+            new = _make_candidates([a["time"] for a in attacks_808],
+                                   *_meas(y, onset_norm, y_gate, onset_gate), sr, bass_norm)
+            drum_hits = _add_808_attacks(cands, new, attacks_808, drum_hits,
+                                         np.asarray(drum_hits["times"], float)[loud & chosen], level_gate)
+            extra["attacks_808"] = attacks_808
         strong = chosen_hits(drum_hits, list(hit_types), hit_percentiles)
         hit_all_t = np.asarray(drum_hits["times"], float)
         hit_all_s = np.asarray(drum_hits["strengths"], float)

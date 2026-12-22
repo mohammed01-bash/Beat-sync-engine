@@ -374,6 +374,71 @@ def low_attacks(y_low: np.ndarray, sr: int) -> tuple[np.ndarray, np.ndarray, np.
     return t, r / r.max(), lv
 
 
+# --cut-808: the bass stem's 808 attacks as cuts of their own. Measured on stillloveyou, see LAST_HITS_REPORT.md.
+CLICK_BAND = (150.0, 500.0)  # a struck 808 clicks here; a slide or a swell of the held note does not
+CLICK_RISE_DB = 13.0  # struck: >= 14.8 dB over the 30 ms before; slides, swells and drum bleed: <= 11.9
+CLICK_SECONDS = 0.06  # the click is fully in within this of its first rise
+CANDIDATE_RISE_DB = 3.0  # smaller rises are not even candidates
+NOTE_SECONDS = 0.25  # an 808's low end builds up within this after the click ...
+NOTE_LOW_REL_DB = 15.0  # ... to within this of the bass stem's loud level (P95); struck 808s reach -12.4 or more
+SILENT_DB = 40.0
+BASS_LEVEL_SECONDS = 0.1  # the level of an attack: peak of the bass stem over this
+
+
+def attacks_808(y_bass: np.ndarray, sr: int) -> list[dict]:
+    """Every possible 808 kick of the bass stem, in time order, with the decision on it.
+
+    Each has ``time``, ``level_db`` (peak of the bass stem as it is in the
+    mix), ``click_db`` (rise in ``CLICK_BAND``), ``low_db`` (30-150 Hz level
+    relative to the stem's P95) and ``decision``: ``808`` for a struck note
+    (a click of ``CLICK_RISE_DB`` with a low end under it), else ``slide or
+    swell`` (the pitch or level moves, nothing is struck), ``no low end`` or
+    ``same note`` (less than ``SAME_808_SECONDS`` after a struck one).
+    """
+    import librosa
+
+    if y_bass.size == 0 or not np.any(y_bass):
+        return []
+    power = np.abs(librosa.stft(y_bass, n_fft=N_FFT, hop_length=HOP, center=True)) ** 2
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=N_FFT)
+    bands = {"click": _band_db(power, freqs, CLICK_BAND), "low": _band_db(power, freqs, BANDS["low"])}
+    # Near silence counts as SILENT_DB under the loud level, so a soft note out of silence is no "click".
+    bands = {k: np.maximum(db, np.percentile(db, 95) - SILENT_DB) for k, db in bands.items()}
+    low_ref = float(np.percentile(bands["low"], 95))
+    post_n, pre_n = (max(1, int(round(s * sr / HOP))) for s in (POST_SECONDS, PRE_SECONDS))
+    lag, note_n = max(1, int(round(0.005 * sr / HOP))), int(round(NOTE_SECONDS * sr / HOP))
+
+    def peaks(db):
+        flux = np.maximum(0.0, np.diff(db, prepend=db[0]))
+        if flux.max() <= 0:
+            return []
+        return [int(f) for f in librosa.onset.onset_detect(onset_envelope=flux / flux.max(), sr=sr, hop_length=HOP,
+                                                           delta=0.02, wait=5)]
+
+    def rise(db, f):
+        return float(db[f:f + post_n].max() - db[max(0, f - lag - pre_n):max(1, f - lag)].mean())
+
+    out, struck = [], -np.inf
+    for f in sorted({f for db in bands.values() for f in peaks(db) if rise(db, f) >= CANDIDATE_RISE_DB}):
+        t, click = f * HOP / sr, rise(bands["click"], f)
+        low = float(bands["low"][f:f + note_n].max()) - low_ref
+        i = int(t * sr)
+        level = 20.0 * np.log10(max(float(np.abs(y_bass[i:i + int(BASS_LEVEL_SECONDS * sr)]).max(initial=0.0)), 1e-6))
+        if t - struck < SAME_808_SECONDS:
+            decision = "same note"
+        elif click < CLICK_RISE_DB:
+            decision = "slide or swell"
+        elif low < -NOTE_LOW_REL_DB:
+            decision = "no low end"
+        else:
+            decision, struck = "808", t
+            # The centered STFT sees a strike half a window early; it reaches half its amplitude at the strike.
+            seg = bands["click"][f:f + max(1, int(round(CLICK_SECONDS * sr / HOP)))]
+            t = (f + int(np.argmax(seg >= seg.max() - 6.0))) * HOP / sr
+        out.append({"time": t, "level_db": level, "click_db": click, "low_db": low, "decision": decision})
+    return out
+
+
 def add_808(hits: dict, feats: dict, y_drums: np.ndarray, y_bass: np.ndarray, sr: int) -> dict:
     """Merge 808 kicks into the drums-stem ``hits``; ``k808`` marks them.
 
