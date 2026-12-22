@@ -180,7 +180,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cut-808", action=argparse.BooleanOptionalAction, default=False,
                         help="spikes mode with --hits, experimental: every struck 808 of the bass stem (a new "
                              "attack, not a slide or a swell of the held note) gets its own cut at its own time, "
-                             "unless a loud drum hit is already there. --min-level-db applies to its level in the "
+                             "unless a loud drum hit is already there; a drums-stem kick that is only the 808 still "
+                             "ringing (nothing starts in the full mix) gets none. --min-level-db applies to its level in the "
                              "bass stem. --debug lists every 808 candidate with the decision. Replaces "
                              "--detect-808 (default: off, --auto included).")
     parser.add_argument("--match-snares", action=argparse.BooleanOptionalAction, default=False,
@@ -640,6 +641,7 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         kwargs["snap_audio"] = stems["drums"]
     if args.gate_source == "drums":
         kwargs.update(gate_audio=stems["drums"], gate_source="drums")
+    ringing_808 = None
     if getattr(args, "hit_types", None):
         import librosa
 
@@ -659,9 +661,14 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
                       hit_percentiles=args.hit_percentiles,
                       hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)
         if cut_808:
-            from src.drum_hits import attacks_808
+            from src.drum_hits import attacks_808, drop_ringing_808
 
-            kwargs["attacks_808"] = attacks_808(*librosa.load(stems["bass"], sr=None, mono=True))
+            level_gate = DEFAULT_MIN_LEVEL_DB if args.min_level_db is None else args.min_level_db
+            y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0]
+            y_mix = librosa.load(args.audio, sr=sr_dr, mono=True)[0]
+            kwargs["attacks_808"] = attacks_808(y_bass, sr_dr)
+            kwargs["drum_hits"], ringing_808 = drop_ringing_808(kwargs["drum_hits"], kwargs["attacks_808"],
+                                                                y_mix, y_bass, sr_dr, level_gate)
     density_method = None
     if args.density == "auto":
         if args.mode == "beats":
@@ -674,6 +681,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         else:
             log(f"Note: --density auto only applies in beats mode; ignored in {args.mode} mode.")
     analysis = analyze_beats(args.audio, **kwargs)
+    if ringing_808:
+        analysis["ringing_808"] = ringing_808
     if density_method:
         analysis["density_method"] = density_method
     if stems:
@@ -736,6 +745,11 @@ def adaptive_summary(analysis: dict) -> list[str]:
         lines.append(f"{'Attack':>9} | {'Level(dB)':>9} | {'Click(dB)':>9} | {'Low(dB)':>7} | Decision")
         lines += [f"{a['time']:9.3f} | {a['level_db']:9.2f} | {a['click_db']:9.1f} | {a['low_db']:7.1f} | {a['decision']}"
                   for a in rows]
+    if analysis.get("ringing_808"):
+        rows = analysis["ringing_808"]
+        lines.append(f"Drums-stem kicks that are only a ringing 808 (nothing starts in the full mix): {len(rows)}")
+        lines += [f"{r['time']:9.3f} | {r['label']:<5} | {r['since_808']:.3f} s after the 808 | mix rise "
+                  f"{r['rise_db']:.1f} dB, mean {r['mean_rise_db']:.1f} dB" for r in rows]
     if analysis.get("lead_frames"):
         lines.append(f"Lead: cuts placed {analysis['lead_frames']} frame(s) at {analysis['fps']:g} fps "
                      f"before the hit (Time is final)")

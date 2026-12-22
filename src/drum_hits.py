@@ -439,6 +439,47 @@ def attacks_808(y_bass: np.ndarray, sr: int) -> list[dict]:
     return out
 
 
+# --cut-808: Demucs moves some of a ringing 808 into the drums stem, where it looks like a new kick. In the full
+# mix nothing starts there. Measured on 18 songs, see INTRO_808_REPORT.md.
+RINGING_MEAN_RISE_DB = 3.0  # mean rise of the four bands in the mix (falls count as 0): bleed <= 2.6, next kick 3.3
+RINGING_MAX_RISE_DB = 9.0  # and no single band rises this much (bleed: <= 6.8)
+
+
+def drop_ringing_808(hits: dict, attacks: list[dict], y_mix: np.ndarray, y_bass: np.ndarray, sr: int,
+                     level_gate: float) -> tuple[dict, list[dict]]:
+    """Take the labels off drums-stem kicks that are only a struck 808 still ringing: ``(hits, rows)``.
+
+    Such a hit has a kick label, comes after a struck 808 (``attacks``) that is
+    loud enough for its own cut (``level_gate``) and whose low end has stayed
+    in the bass stem ever since, and starts nothing in the
+    full mix: no band rises there. ``rows`` lists them (``time``, ``label``,
+    ``rise_db``, ``mean_rise_db``, ``since_808``). ``hits`` is not modified.
+    """
+    import librosa
+
+    struck = np.array([a["time"] for a in attacks if a["decision"] == "808" and a["level_db"] >= level_gate])
+    times = np.asarray(hits["times"], float)
+    if not struck.size or not times.size or not y_mix.size or not y_bass.size:
+        return hits, []
+    power = np.abs(librosa.stft(y_bass, n_fft=N_FFT, hop_length=HOP, center=True)) ** 2
+    low = _band_db(power, librosa.fft_frequencies(sr=sr, n_fft=N_FFT), BANDS["low"])
+    ringing = low >= np.percentile(low, 95) - NOTE_LOW_REL_DB
+    rise = np.array([f["rise"] for f in band_features(y_mix, sr, times).values()])
+    types, rows = list(hits["types"]), []
+    for i, t in enumerate(times):
+        before = struck[struck < t - MERGE_SECONDS]
+        if "kick" not in types[i] or not before.size:
+            continue
+        # A new note can cancel the old one for a moment: look once its low end is built up.
+        a, b = (int(round(x * sr / HOP)) for x in (min(before[-1] + AFTER_KICK_SECONDS, t), t))
+        top, mean = float(rise[:, i].max()), float(np.maximum(rise[:, i], 0.0).mean())
+        if ringing[a:b + 1].all() and top < RINGING_MAX_RISE_DB and mean < RINGING_MEAN_RISE_DB:
+            rows.append({"time": float(t), "label": label(types[i]), "rise_db": top, "mean_rise_db": mean,
+                         "since_808": float(t - before[-1])})
+            types[i] = set()
+    return ({**hits, "types": types} if rows else hits), rows
+
+
 def add_808(hits: dict, feats: dict, y_drums: np.ndarray, y_bass: np.ndarray, sr: int) -> dict:
     """Merge 808 kicks into the drums-stem ``hits``; ``k808`` marks them.
 
