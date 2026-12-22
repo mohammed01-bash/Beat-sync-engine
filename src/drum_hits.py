@@ -213,8 +213,10 @@ def _sound_distances(spec: np.ndarray, i: int, groups: dict) -> tuple[np.ndarray
 FALSE_SNARE_MAX_DB = 3.0  # as close as this to the song's hats (offbeat hats: <= 2.7; next S-only hits: >= 3.2)
 FALSE_SNARE_MARGIN_DB = 2.0  # and closer to them than to the K+S backbeat by this (offbeat hats: >= 3.1; next: 0.6)
 
+STRICT_SPREAD_PERCENTILE = 90.0  # --strict-snares: a hat may be as far from the song's hats as 90% of them are
 
-def drop_false_snares(hits: dict, y: np.ndarray, sr: int) -> dict:
+
+def drop_false_snares(hits: dict, y: np.ndarray, sr: int, strict: bool = False) -> dict:
     """Relabel an S-only hit as hat when it is the same sound as the song's own hats, not its backbeat snare.
 
     A bright hat with some mid band can fall on either side of the fixed snare
@@ -223,7 +225,10 @@ def drop_false_snares(hits: dict, y: np.ndarray, sr: int) -> dict:
     song's hats (``_sound_distances``) and at least ``FALSE_SNARE_MARGIN_DB``
     closer to them than to its confirmed backbeat snare, the ``K+S`` hits.
     Songs with fewer than ``MATCH_NEAREST`` hats or ``K+S`` hits are left
-    alone. Returns ``hits`` itself when nothing changes.
+    alone. ``strict`` (``--strict-snares``) widens the first limit to the
+    spread of the song's own hats (``STRICT_SPREAD_PERCENTILE`` of each hat's
+    distance to the others), for songs whose hats vary more than 3 dB.
+    Returns ``hits`` itself when nothing changes.
     """
     times = np.asarray(hits["times"], float)
     if times.size == 0 or y.size == 0:
@@ -232,12 +237,16 @@ def drop_false_snares(hits: dict, y: np.ndarray, sr: int) -> dict:
     if min(m.sum() for m in groups.values()) < MATCH_NEAREST:
         return hits
     spec = hit_spectra(y, sr, times)
+    limit = FALSE_SNARE_MAX_DB
+    if strict:
+        spread = [_sound_distances(spec, i, groups)[1]["hat"] for i in np.flatnonzero(groups["hat"])]
+        limit = max(limit, float(np.percentile(spread, STRICT_SPREAD_PERCENTILE)))
     false = set()
     for i in np.flatnonzero(loud):
         if hits["types"][i] != {"snare"}:
             continue
         _, d = _sound_distances(spec, i, groups)
-        if d["hat"] <= FALSE_SNARE_MAX_DB and d["backbeat"] - d["hat"] >= FALSE_SNARE_MARGIN_DB:
+        if d["hat"] <= limit and d["backbeat"] - d["hat"] >= FALSE_SNARE_MARGIN_DB:
             false.add(int(i))
     if not false:
         return hits
@@ -280,7 +289,8 @@ def match_snares(hits: dict, y: np.ndarray, sr: int) -> dict:
     return {**hits, "types": [{"snare"} if i in matched else t for i, t in enumerate(types)], "matched": matched}
 
 
-def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None, snares_by_match: bool = False) -> dict:
+def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None, snares_by_match: bool = False,
+             strict_snares: bool = False) -> dict:
     """Onsets of a drums signal with their types: ``{"times", "strengths", "types", "type_strength"}``.
 
     ``strengths`` are the normalized onset strengths, ``types`` a set per
@@ -292,7 +302,7 @@ def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None, snares_by
     onset), ``bleed_kicks`` and ``added_808`` when anything changed. Songs
     where nothing changes get the drums-only result unchanged.
     S-only hits that are really the song's hats are always relabelled
-    (``drop_false_snares``); ``snares_by_match`` then runs ``match_snares``,
+    (``drop_false_snares``, wider with ``strict_snares``); ``snares_by_match`` then runs ``match_snares``,
     both on the drums-only result.
     """
     from src.audio_analyzer import _onset_peaks
@@ -302,7 +312,7 @@ def classify(y: np.ndarray, sr: int, y_bass: np.ndarray | None = None, snares_by
     types, type_strength = classify_features(feats)
     hits = {"times": np.asarray(times, float), "strengths": np.asarray(strengths, float),
             "types": types, "type_strength": type_strength}
-    hits = drop_false_snares(hits, y, sr)
+    hits = drop_false_snares(hits, y, sr, **({"strict": True} if strict_snares else {}))
     if snares_by_match:
         hits = match_snares(hits, y, sr)
     if y_bass is not None:

@@ -183,6 +183,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "(debug 'S*'); such a hit may be up to 3 dB quieter than the snares it matches, "
                              "even below --min-level-db (default: off; on with --auto in spikes mode, "
                              "--no-match-snares turns it off).")
+    parser.add_argument("--strict-snares", action=argparse.BooleanOptionalAction, default=False,
+                        help="--hits, experimental: a hit labelled only snare that is clearly closer to the "
+                             "song's hats than to its kick+snare backbeat counts as a hat even in songs whose "
+                             "hats vary a lot (default: off, --auto included).")
     parser.add_argument("--hit-strength-percentile", metavar="P|TYPE=P,...", default=None,
                         help="--hits: drop weak hits, below this percentile (0-100) of their type's "
                              "band level in the song; one number for every type or per type, e.g. "
@@ -640,6 +644,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         use_808 = args.detect_808 and stems.get("bass")
         y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0] if use_808 else None
         match = {"snares_by_match": True} if args.match_snares else {}
+        if args.strict_snares:
+            match["strict_snares"] = True
         kwargs.update(drum_hits=classify(y_dr, sr_dr, y_bass, **match), hit_types=args.hit_types,
                       hit_percentiles=args.hit_percentiles,
                       hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)
