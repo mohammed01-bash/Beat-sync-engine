@@ -8,7 +8,9 @@ when its post-onset level is within ``REL_DB`` of that band's
 ``REF_PERCENTILE`` over all onsets of the song, and it rose by at least
 ``RISE_DB``. Then:
 
-* kick: the 30-150 Hz band is hit;
+* kick: the 30-150 Hz band is hit; when the hit also has a hat and no
+  snare, the low band must rise by at least ``KICK_HAT_RISE_DB``, else it is
+  just a hat over a low end that is still ringing;
 * snare (claps included): the 150 Hz-2 kHz band is hit together with a
   noise burst: the 2-6 kHz band is hit and within ``NOISE_REL_DB`` of the
   song's reference (a kick's beater click reaches that band too, but
@@ -36,6 +38,7 @@ PRE_SECONDS = 0.03  # before the onset: what the hit has to rise over
 REF_PERCENTILE = 90.0
 REL_DB = 12.0
 RISE_DB = 3.0
+KICK_HAT_RISE_DB = 7.0  # K+H: loud hats over a ringing low end rise 3.2-4.9 dB, real ones 9.4+ (CLEAN_HITS_REPORT.md)
 NOISE_REL_DB = 6.0  # snare noise burst: within this of the song's loud 2-6 kHz hits (kicks sit ~9-20 dB below)
 CLASSIFIERS = ("bands",)
 MERGE_SECONDS = 0.04  # a bass-stem 808 attack and a drums-stem onset this close are one hit
@@ -142,6 +145,8 @@ def classify_features(feats: dict[str, dict[str, np.ndarray]]) -> tuple[list[set
             t.add("snare")
         if on["high"][i] and "snare" not in t:
             t.add("hat")
+            if feats["low"]["rise"][i] < KICK_HAT_RISE_DB:
+                t.discard("kick")
         types.append(t)
     return types, {t: rel[TYPE_BAND[t]] for t in TYPES}
 
