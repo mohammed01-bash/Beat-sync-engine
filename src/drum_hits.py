@@ -682,3 +682,75 @@ def chosen_hits(hits: dict, chosen: list[str], percentiles: dict[str, float] | N
         thr = float(np.percentile(s[has], percentiles.get(t, 0.0)))
         keep |= has & (s >= thr - 1e-9)
     return keep
+
+
+# ---- --steady-hits: a hat or untyped hit that carries the beat alone ------------------------------------
+# Thresholds measured on 46 songs, see SONG_LIMIT_REPORT.md.
+STEADY_STRETCH_SECONDS = 2.5  # only where no cut falls for at least this long
+STEADY_MIN_HITS = 5
+STEADY_MIN_GAP = 0.5  # s between two of them; also how far around a hit the others are compared
+STEADY_GAP_TOLERANCE = 0.05  # a gap may differ this much from the series' own (measured: <= 2%)
+STEADY_STAND_OUT_DB = 6.0  # louder than every other drum hit around it (measured: >= 8.3; single hats elsewhere <= 2.4)
+STEADY_LEVEL_DROP_DB = 5.0  # at most this far under the level limit (measured: <= 3.1; quieter hat patterns >= 9)
+STEADY_WEAK_DROP_DB = 15.0  # one weaker real hit between two loud ones: within this of the series (12.7; next 27.7)
+
+
+def steady_hits(times, levels, plain, cut_times, duration: float, level_gate: float) -> list[list[int]]:
+    """Series of steady, loud hits in stretches without a cut: lists of indices into ``times``.
+
+    ``times``/``levels`` are all drum onsets in time order, ``plain`` marks the
+    ones without a kick or snare label and ``cut_times`` the cuts so far. In a
+    stretch of ``STEADY_STRETCH_SECONDS`` without a cut, a plain hit counts
+    when it stands ``STEADY_STAND_OUT_DB`` over every other onset within
+    ``STEADY_MIN_GAP`` and is at most ``STEADY_LEVEL_DROP_DB`` under
+    ``level_gate``. ``STEADY_MIN_HITS`` of them the same gap apart make a
+    series. One weaker hit may sit between two loud ones when it is a real
+    onset on that step; an empty step ends the series, nothing is ever placed
+    on it.
+    """
+    times, levels = np.asarray(times, float), np.asarray(levels, float)
+    plain = np.asarray(plain, bool)
+    edges = [0.0, *sorted(float(t) for t in cut_times), float(duration)]
+    out: list[list[int]] = []
+    for a, b in zip(edges, edges[1:]):
+        if b - a < STEADY_STRETCH_SECONDS:
+            continue
+        clear = []
+        for i in np.flatnonzero(plain & (times > a) & (times < b)):
+            near = np.abs(times - times[i]) <= STEADY_MIN_GAP
+            near[i] = False
+            if not near.any() or levels[i] - levels[near].max() >= STEADY_STAND_OUT_DB:
+                clear.append(int(i))
+        loud = [i for i in clear if levels[i] >= level_gate - STEADY_LEVEL_DROP_DB]
+
+        def on_step(pool, t, gap):
+            i = min(pool, key=lambda i: abs(times[i] - t), default=None)
+            return i if i is not None and abs(times[i] - t) <= STEADY_GAP_TOLERANCE * gap else None
+
+        found = []
+        for k, first in enumerate(loud):
+            for second in loud[k + 1:]:
+                series, strong = [first, second], 2
+                if times[second] - times[first] < STEADY_MIN_GAP:
+                    continue
+                while True:
+                    gap = (times[series[-1]] - times[first]) / (len(series) - 1)
+                    i = on_step(loud, times[series[-1]] + gap, gap)
+                    if i is not None:
+                        series.append(i)
+                        strong += 1
+                        continue
+                    weak = on_step(clear, times[series[-1]] + gap, gap)
+                    after = None if weak is None else on_step(loud, times[weak] + gap, gap)
+                    if after is None or levels[weak] < np.median(levels[series]) - STEADY_WEAK_DROP_DB:
+                        break
+                    series += [weak, after]
+                    strong += 1
+                if strong >= STEADY_MIN_HITS:
+                    found.append(series)
+        used: set[int] = set()
+        for series in sorted(found, key=len, reverse=True):
+            if not used & set(series):
+                used |= set(series)
+                out.append(series)
+    return sorted(out)

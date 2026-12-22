@@ -196,6 +196,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "(debug 'S*'); such a hit may be up to 3 dB quieter than the snares it matches, "
                              "even below --min-level-db (default: off; on with --auto in spikes mode, "
                              "--no-match-snares turns it off).")
+    parser.add_argument("--steady-hits", action=argparse.BooleanOptionalAction, default=False,
+                        help="--hits kick,snare in spikes mode: where no cut falls for 2.5 s or more, cut on steady "
+                             "loud drum hits that are labelled hat or not at all: at least 5, evenly spaced, 0.5 s or "
+                             "more apart and clearly louder than the hits around them, up to 5 dB under the level "
+                             "limit (debug 'yes (steady)'). Only real hits, never an empty step (default: off; on "
+                             "with --auto in spikes mode, --no-steady-hits turns it off).")
     parser.add_argument("--strict-snares", action=argparse.BooleanOptionalAction, default=False,
                         help="--hits, experimental: a hit labelled only snare that is clearly closer to the "
                              "song's hats than to its kick+snare backbeat counts as a hat even in songs whose "
@@ -280,7 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Cut on every real kick/snare hit: --mode spikes --analyze-on drums --hits "
                              f"kick,snare --min-interval 0 --min-level-db {AUTO_SPIKES_MIN_LEVEL_DB:g} "
                              "(lower, down to -12, when the song's own kicks and snares are quieter) "
-                             "--snap-to-onset 40 --lead-frames 2 --match-snares; no beat grid, no spacing. With --mode "
+                             "--snap-to-onset 40 --lead-frames 2 --match-snares --steady-hits; no beat grid, no spacing. With --mode "
                              "beats it cuts on the beat grid instead: --beat-tracker beatthis, "
                              "--gate-source drums, --density auto, --hits kick,snare --subdivide 4, snap "
                              "40, lead 2, and --start-bpm (with a half/double tempo check), "
@@ -674,6 +680,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
     if hits is not None:
         kwargs.update(drum_hits=hits, hit_types=args.hit_types, hit_percentiles=args.hit_percentiles,
                       hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)
+        if args.steady_hits:
+            kwargs["steady_hits"] = True
         if cut_808:
             from src.drum_hits import attacks_808, drop_ringing_808, low_onsets
 
@@ -752,6 +760,9 @@ def adaptive_summary(analysis: dict) -> list[str]:
         if "matched" in hits:  # only with --match-snares, when it relabelled something
             m = hits["matched"]
             lines.append(f"Matched snares: {m['onsets']} hat/untyped hits relabelled S*; cuts on them {m['cuts']}")
+        for s in analysis.get("steady_hits", []):
+            lines.append(f"Steady hits (no kick/snare around): {len(s)} from {s[0]:.3f} to {s[-1]:.3f}, "
+                         f"every {(s[-1] - s[0]) / (len(s) - 1):.3f} s")
         if "k808" in hits:  # only when the bass stem changed something
             k = hits["k808"]
             lines.append(f"808 (bass stem): {k['onsets']} kick onsets marked 808 ({k['added']} new), "

@@ -101,7 +101,7 @@ def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict 
     filter replaces the relative gate. With ``mode="spikes"`` (plain
     ``--auto``) the drums stem itself is analyzed, there is no relative gate
     and no section density: every loud kick/snare gets its cut, and (with
-    ``hits``) ``--match-snares`` is on. Options in
+    ``hits``) ``--match-snares`` and ``--steady-hits`` are on. Options in
     ``user_set`` keep the user's value.
     """
     user_values = user_values or {}
@@ -125,6 +125,7 @@ def adaptive_choices(user_set: set | frozenset = frozenset(), user_values: dict 
         ]
         if hits:
             rows.append(("match_snares", True, "hits that match the song's own snares/claps count as snares (S*)"))
+            rows.append(("steady_hits", True, "steady loud hits without a kick/snare label get cuts where nothing else does"))
     else:
         rows = [
             ("beat_tracker", *tracker),

@@ -611,6 +611,41 @@ def _assign_hits(cands: list[_Candidate], hits: dict, hit_types: list[str], stro
                 c.reason = "no hit"
 
 
+def _keep_steady_hits(cands: list[_Candidate], hits: dict, duration: float, level_gate: float,
+                      window: float) -> list[list[float]]:
+    """``--steady-hits``: keep the candidates of ``src.drum_hits.steady_hits``; returns the hit times per series.
+
+    Runs after ``_assign_hits``. Each one takes the strongest free drum onset
+    within ``window`` without a kick/snare label; without one it is no hit and
+    the whole series is left alone.
+    """
+    from src.drum_hits import steady_hits
+
+    order = sorted(cands, key=lambda c: c.time)
+    times, strengths = np.asarray(hits["times"], float), np.asarray(hits["strengths"], float)
+    claimed = {c.hit_index for c in cands if c.reason is None}
+    out = []
+    for series in steady_hits([c.time for c in order], [c.level_db for c in order],
+                              [c.reason is not None and not set((c.hit or "").upper()) & {"K", "S"} for c in order],
+                              [c.time for c in order if c.reason is None], duration, level_gate):
+        picked = {}
+        for k in series:
+            near = [int(i) for i in np.flatnonzero(np.abs(times - order[k].time) <= window + 1e-9)
+                    if i not in claimed and not hits["types"][i] & {"kick", "snare"}]
+            if not near:
+                break
+            picked[k] = max(near, key=lambda i: (strengths[i], -abs(times[i] - order[k].time)))
+            claimed.add(picked[k])
+        if len(picked) < len(series):
+            continue
+        for k, i in picked.items():
+            c = order[k]
+            c.reason, c.tag, c.hit_index = None, "steady", i
+            c.hit_kind = "hat" if "hat" in hits["types"][i] else None
+        out.append([round(float(times[i]), 6) for i in picked.values()])
+    return out
+
+
 ROLL_MIN_HITS = 3  # a roll: at least this many consecutive chosen-type hits ...
 ROLL_REGULARITY = 1.3  # ... whose gaps differ by at most this factor (longest / shortest) ...
 ROLL_GRID_FRACTION = 0.9  # ... and are shorter than this fraction of the grid step at the point
@@ -959,6 +994,7 @@ def analyze_beats(
     hit_percentiles: dict | None = None,
     hit_window_ms: float = DEFAULT_HIT_WINDOW_MS,
     attacks_808: list[dict] | None = None,
+    steady_hits: bool = False,
     intro_onsets: list[dict] | None = None,
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
@@ -1107,6 +1143,11 @@ def analyze_beats(
             mode with ``kick`` in ``hit_types`` only. Struck 808s become
             candidates of their own (``_add_808_attacks``); the result gains
             ``attacks_808`` with the decision on each. ``None`` changes nothing.
+        steady_hits: ``spikes`` mode with both ``kick`` and ``snare`` in
+            ``hit_types`` only: in a stretch without a cut, steady loud hits
+            without a kick/snare label get cuts (``src.drum_hits.steady_hits``;
+            debug reason ``steady``); the result then gains ``steady_hits``
+            (the hit times of each series). ``False`` changes nothing.
         intro_onsets: ``src.drum_hits.low_onsets`` of the full mix; with
             ``attacks_808`` only. When the song's first cut is an 808, the
             onsets that carry the beat before it (``src.drum_hits.intro_beats``)
@@ -1341,6 +1382,10 @@ def analyze_beats(
             hit_levels = _peak_levels_db(y if y_gate is None else y_gate, sr, hit_all_t)
             _revive_matched(cands, drum_hits, hit_levels, level_gate, hit_window_ms / 1000.0)
         _assign_hits(cands, drum_hits, list(hit_types), strong, hit_window_ms / 1000.0)
+        if steady_hits and mode == "spikes" and {"kick", "snare"} <= set(hit_types):
+            series = _keep_steady_hits(cands, drum_hits, duration, level_gate, hit_window_ms / 1000.0)
+            if series:
+                extra["steady_hits"] = series
         _space_hit_cuts(cands, duration, beat_offset, hit_all_s)
         cut_points = [0.0] + sorted(round(c.cut_time, 6) for c in cands if c.reason is None) + [round(duration, 6)]
     else:
