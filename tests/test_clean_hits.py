@@ -80,3 +80,48 @@ def test_classify_drops_false_snares_before_matching(monkeypatch):
 
 def test_silence_has_no_false_snares():
     assert dh.classify(np.zeros(0, np.float32), SR)["times"].size == 0
+
+
+# ---- a kick struck again while the last one still rings (LAST_HITS_REPORT.md, step 2) ----------------
+
+
+def _ringing(mid_rise, low=-1.0, mid=-5.0, high=-25.0, noise=-25.0):
+    """An onset whose loud low band does not rise."""
+    f = _features(0.5, mid=mid, high=high)
+    f["low"]["post"][-1], f["mid"]["rise"][-1], f["noise"]["post"][-1] = low, mid_rise, noise
+    return dh.classify_features(f)[0][-1]
+
+
+@pytest.mark.parametrize("mid_rise, expected", [(17.1, {"kick"}), (21.8, {"kick"}), (6.3, set()), (-4.0, set())])
+def test_a_kick_roll_over_a_ringing_low_end(mid_rise, expected):
+    assert _ringing(mid_rise) == expected
+
+
+def test_a_knock_alone_is_not_a_kick():
+    assert _ringing(20.0, low=-13.0) == set()  # no low end under it
+    assert _ringing(20.0, mid=-19.0) == set()  # bass movement: the mid band is far below the song's hits
+    assert _ringing(20.0, high=0.0) == {"hat"}
+    assert _ringing(20.0, noise=-1.0) == {"snare"}
+
+
+def test_a_fast_kick_roll_is_found_in_audio():
+    """A low end that rings through the whole roll, with only the knock marking each new hit."""
+    t = np.arange(int(0.12 * SR)) / SR
+    knock = 0.5 * np.sin(2 * np.pi * 300 * t) * np.exp(-t * 60) * np.minimum(1.0, t / 0.002)
+    y = np.zeros(int(6 * SR))
+
+    def ring(start, seconds):
+        n = int(seconds * SR)
+        fade = np.minimum(1.0, np.minimum(np.arange(n), n - np.arange(n)) / (0.004 * SR))
+        y[int(start * SR):int(start * SR) + n] += 0.6 * fade * np.sin(2 * np.pi * 50 * np.arange(n) / SR)
+
+    roll = [2.5 + 0.145 * k for k in range(4)]
+    for start, seconds in ((0.5, 0.2), (1.5, 0.2), (2.5, 0.7)):
+        ring(start, seconds)
+    snare, hat = _noise(300, 7000, 0.15, 25, 1), _noise(7000, 15000, 0.1, 50, 2)
+    for x, sound in [(x, knock) for x in [0.5, 1.5] + roll] + [(x, snare) for x in (1.0, 4.0)] + [(x, hat) for x in (4.5, 5.0)]:
+        y[int(x * SR):int(x * SR) + sound.size] += 0.6 * sound
+    h = dh.classify(y.astype(np.float32), SR)
+    kicks = h["times"][["kick" in x for x in h["types"]]]
+    assert all(np.min(np.abs(kicks - x)) < 0.03 for x in roll)
+    assert not np.any(np.min(np.abs(kicks[:, None] - np.array([0.5, 1.5] + roll)), axis=1) > 0.03)  # and nothing else
