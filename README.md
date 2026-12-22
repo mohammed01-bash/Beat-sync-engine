@@ -58,8 +58,12 @@ Anything you set yourself, on the command line or in a preset, overrides the aut
 - `--no-match-snares` turns off a check that is on here: a hit whose sound clearly matches the song's own
   snares or claps better than its hats counts as a snare, even slightly below the level limit (debug label `S*`).
 - `--cut-808` (experimental, off by default) gives every struck 808 in the bass stem its own cut, for songs
-  whose kicks are 808s. Slides and swells of a held 808 give no cut; `--debug` lists every candidate. In songs
+  whose kicks are 808s. Slides and swells of a held 808 give no cut; `--debug` lists every candidate. A kick in
+  the drums stem that is only the 808 still ringing (nothing starts there in the full mix) gets no cut. In songs
   with a melodic 808 bass line it adds a cut on most notes.
+- `--intro-beats` (experimental, off by default, needs `--cut-808`) also cuts on the beat of a drumless intro that
+  leads into the first 808: real onsets with a strong low end, one of the song's 808 gaps apart, judged by the
+  loudness of their own section. It does nothing when drums come before the first 808.
 - `--strict-snares` (experimental, off by default) also turns snare labels into hats in songs whose hats vary a lot.
 
 **Beat-grid mode:** `--auto --mode beats` cuts on the tracked beats instead: Beat This! tracker, Demucs
@@ -89,7 +93,7 @@ rated perfect are in `presets/*_perfect.yaml`. `tests/test_baselines.py` pins th
 
 ## Known limitations
 
-- The level limit is one number for the whole song: hits in a quiet intro can fall below it.
+- The level limit is one number for the whole song: hits in a quiet intro can fall below it (`--intro-beats` helps only in songs whose first cut is an 808).
 - 808 kicks get cuts only with `--cut-808` (or `--detect-808` on the beat grid), and only on a new attack: a held or gliding 808 gives no cut.
 - In `--mode beats`, the section density filter can skip hits in quiet intros.
 - Claps that look like hi-hats in the drums stem (no mid band) stay hats.
