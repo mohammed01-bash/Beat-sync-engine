@@ -70,7 +70,9 @@ it when you don't pass `--mode`.
 2. Every onset of the drums stem is a candidate; the ones quieter than the level limit are dropped.
    (With `--mode beats`, the candidates are the **Beat This!** beats subdivided into 16th notes.)
 3. Each onset is labelled **kick / snare / hat** from per-song relative band energy
-   (`src/drum_hits.py`). A candidate is kept only if it has its own kick or snare hit.
+   (`src/drum_hits.py`). A hat over a low end that is still ringing is not a kick, and a hit that sounds
+   like the song's own hats rather than its backbeat snare is a hat. A candidate is kept only if it has
+   its own kick or snare hit.
 4. Kept cuts snap to their hit and then move **2 frames earlier**, so the new shot is on screen when
    the hit lands. Cut frames are `round(t * fps)` from absolute time, so the timing never drifts.
 5. Clips are cut and joined with ffmpeg, reading from proxies cached in `.cache/proxies/`.
