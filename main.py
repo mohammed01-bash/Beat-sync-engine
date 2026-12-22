@@ -184,6 +184,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "ringing (nothing starts in the full mix) gets none. --min-level-db applies to its level in the "
                              "bass stem. --debug lists every 808 candidate with the decision. Replaces "
                              "--detect-808 (default: off, --auto included).")
+    parser.add_argument("--intro-beats", action=argparse.BooleanOptionalAction, default=False,
+                        help="--cut-808, experimental: when the song's first cut is an 808, also cut on the beat of "
+                             "the intro before it: onsets of the full mix with a strong low end, loud enough in "
+                             "their own section (--min-level-db below the loudest moment within 1 s) and one of the "
+                             "song's usual 808 gaps apart, back to the first gap without one. Never a cut without "
+                             "an onset. --debug lists the onsets (default: off, --auto included).")
     parser.add_argument("--match-snares", action=argparse.BooleanOptionalAction, default=False,
                         help="--hits: relabel a hat or untyped hit as snare when its spectrum "
                              "clearly matches the song's own snares/claps better than its hats and kicks "
@@ -652,6 +658,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         cut_808 = args.cut_808 and args.mode == "spikes" and "kick" in args.hit_types
         if args.cut_808 and not cut_808:
             log("Note: --cut-808 only applies in spikes mode with kick hits; ignored.")
+        if args.intro_beats and not cut_808:
+            log("Note: --intro-beats needs --cut-808 in spikes mode; ignored.")
         use_808 = args.detect_808 and not cut_808 and stems.get("bass")
         y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0] if use_808 else None
         match = {"snares_by_match": True} if args.match_snares else {}
@@ -661,7 +669,7 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
                       hit_percentiles=args.hit_percentiles,
                       hit_window_ms=args.snap_to_onset if args.snap_to_onset > 0 else 40.0)
         if cut_808:
-            from src.drum_hits import attacks_808, drop_ringing_808
+            from src.drum_hits import attacks_808, drop_ringing_808, low_onsets
 
             level_gate = DEFAULT_MIN_LEVEL_DB if args.min_level_db is None else args.min_level_db
             y_bass = librosa.load(stems["bass"], sr=sr_dr, mono=True)[0]
@@ -669,6 +677,10 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
             kwargs["attacks_808"] = attacks_808(y_bass, sr_dr)
             kwargs["drum_hits"], ringing_808 = drop_ringing_808(kwargs["drum_hits"], kwargs["attacks_808"],
                                                                 y_mix, y_bass, sr_dr, level_gate)
+            if args.intro_beats:
+                first = min((a["time"] for a in kwargs["attacks_808"]
+                             if a["decision"] == "808" and a["level_db"] >= level_gate), default=0.0)
+                kwargs["intro_onsets"] = low_onsets(y_mix, sr_dr, first)
     density_method = None
     if args.density == "auto":
         if args.mode == "beats":
@@ -750,6 +762,12 @@ def adaptive_summary(analysis: dict) -> list[str]:
         lines.append(f"Drums-stem kicks that are only a ringing 808 (nothing starts in the full mix): {len(rows)}")
         lines += [f"{r['time']:9.3f} | {r['label']:<5} | {r['since_808']:.3f} s after the 808 | mix rise "
                   f"{r['rise_db']:.1f} dB, mean {r['mean_rise_db']:.1f} dB" for r in rows]
+    if "intro_beats" in analysis:
+        rows = analysis["intro_beats"]
+        lines.append(f"Intro beats (low end of the full mix, before the first 808): {len(rows)} onsets, "
+                     f"{sum(r['decision'] == 'beat' for r in rows)} beats")
+        lines += [f"{r['time']:9.3f} | low rise {r['low_rise_db']:5.1f} dB | level in section {r['level_db']:6.2f} dB"
+                  f" | {r['decision']}" for r in rows]
     if analysis.get("lead_frames"):
         lines.append(f"Lead: cuts placed {analysis['lead_frames']} frame(s) at {analysis['fps']:g} fps "
                      f"before the hit (Time is final)")

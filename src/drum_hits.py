@@ -480,6 +480,104 @@ def drop_ringing_808(hits: dict, attacks: list[dict], y_mix: np.ndarray, y_bass:
     return ({**hits, "types": types} if rows else hits), rows
 
 
+# --intro-beats: the beat of an intro that ends in 808s, from the low end of the full mix. Measured on stillloveyou,
+# see INTRO_808_REPORT.md.
+INTRO_CANDIDATE_RISE_DB = 9.0  # smaller low-band rises are not listed
+INTRO_RISE_DB = 13.0  # a beat's low band rises this much in the mix (beats: >= 13.8; other onsets on a step: <= 9.9)
+INTRO_SECTION_SECONDS = 1.0  # its level is relative to the loudest moment within this
+STEP_SECONDS = 0.025  # a gap between two 808s is the same step as another one within this
+STEP_SHARE = 0.15  # a step is a gap that makes up at least this share of the gaps (steps: 25% and 69%; next gap: 3%)
+STEP_MIN_COUNT = 3
+
+
+def low_onsets(y_mix: np.ndarray, sr: int, until: float) -> list[dict]:
+    """Onsets before ``until`` where the low band of the full mix rises: ``time``, ``low_rise_db``, ``level_db``.
+
+    ``level_db`` is the peak at the onset relative to the loudest moment within
+    ``INTRO_SECTION_SECONDS`` (and before ``until``, where the drop starts), so
+    a quiet intro is judged by its own loudness.
+    """
+    import librosa
+
+    end = int(max(0.0, until - STEP_SECONDS) * sr)
+    if not np.any(y_mix[:end]):
+        return []
+    power = np.abs(librosa.stft(y_mix, n_fft=N_FFT, hop_length=HOP, center=True)) ** 2
+    low = _band_db(power, librosa.fft_frequencies(sr=sr, n_fft=N_FFT), BANDS["low"])
+    # Digital silence is as quiet as SILENT_DB under the loud level: a soft note out of it is not a jump.
+    low = np.maximum(low, np.percentile(low, 95) - 2 * SILENT_DB)
+    post_n, pre_n, lag = (max(1, int(round(x * sr / HOP))) for x in (POST_SECONDS, PRE_SECONDS, 0.005))
+    rise = np.zeros(low.size)
+    for f in range(lag + pre_n, low.size - post_n):
+        rise[f] = low[f:f + post_n].max() - low[f - lag - pre_n:f - lag].mean()
+    env = librosa.onset.onset_strength(y=librosa.effects.percussive(y_mix), sr=sr, hop_length=HOP)
+    env = np.pad(env, (0, max(0, low.size - env.size)))
+    n = int(INTRO_SECTION_SECONDS * sr)
+    out = []
+    for f in np.flatnonzero(rise >= INTRO_CANDIDATE_RISE_DB):
+        a = max(0, f - post_n)
+        if f != a + int(np.argmax(rise[a:f + post_n + 1])):
+            continue
+        g = max(0, f - lag)  # the low band rises early (centered STFT): the attack is the first strong onset peak
+        seg = env[g:f + post_n + 1]
+        g += next(k for k in range(seg.size) if seg[k] >= 0.9 * seg.max()
+                  and (k + 1 == seg.size or seg[k + 1] <= seg[k]))
+        i = int(g * HOP)
+        if i >= end:
+            break
+        near = np.abs(y_mix[max(0, i - int(0.02 * sr)):min(end, i + int(0.05 * sr))]).max(initial=0.0)
+        section = np.abs(y_mix[max(0, i - n):min(end, i + n)]).max(initial=0.0)
+        out.append({"time": g * HOP / sr, "low_rise_db": float(rise[f]),
+                    "level_db": float(20.0 * np.log10(max(near, 1e-6) / max(section, 1e-6)))})
+    return out
+
+
+def common_steps(times) -> list[float]:
+    """The gaps that keep coming back between consecutive ``times``, most common first."""
+    gaps = np.diff(np.sort(np.asarray(times, float)))
+    total, steps = gaps.size, []
+    while gaps.size:
+        close = np.abs(gaps[:, None] - gaps[None, :]) <= STEP_SECONDS
+        group = close[int(np.argmax(close.sum(axis=1)))]
+        if group.sum() < max(STEP_MIN_COUNT, STEP_SHARE * total):
+            break
+        steps.append(float(np.median(gaps[group])))
+        gaps = gaps[~group]
+    return steps
+
+
+def intro_beats(onsets: list[dict], strikes, level_gate: float) -> list[dict]:
+    """``--intro-beats``: the ``low_onsets`` before the first 808 of ``strikes``, with the decision on each.
+
+    Walks back from the first 808, one of the song's own 808 steps
+    (``common_steps``) at a time. A step only counts when a real onset is there,
+    with a strong low end and loud enough in its own section
+    (``level_gate``); at the first step without one the walk ends. Nothing is
+    ever placed between onsets.
+    """
+    strikes = np.sort(np.asarray(strikes, float))
+    if not strikes.size:
+        return []
+    rows = [dict(o, decision="not on an 808 step") for o in onsets if o["time"] < strikes[0] - STEP_SECONDS]
+    for r in rows:
+        if r["low_rise_db"] < INTRO_RISE_DB:
+            r["decision"] = "weak low end"
+        elif r["level_db"] < level_gate:
+            r["decision"] = "too quiet for its section"
+    steps, at = common_steps(strikes), float(strikes[0])
+    while True:
+        found = None
+        for step in steps:
+            near = [r for r in rows if r["decision"] == "not on an 808 step"
+                    and abs(r["time"] - (at - step)) <= STEP_SECONDS]
+            if near:
+                found = min(near, key=lambda r: abs(r["time"] - (at - step)))
+                break
+        if found is None:
+            return rows
+        found["decision"], at = "beat", found["time"]
+
+
 def add_808(hits: dict, feats: dict, y_drums: np.ndarray, y_bass: np.ndarray, sr: int) -> dict:
     """Merge 808 kicks into the drums-stem ``hits``; ``k808`` marks them.
 

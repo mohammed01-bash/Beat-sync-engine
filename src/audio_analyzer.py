@@ -959,6 +959,7 @@ def analyze_beats(
     hit_percentiles: dict | None = None,
     hit_window_ms: float = DEFAULT_HIT_WINDOW_MS,
     attacks_808: list[dict] | None = None,
+    intro_onsets: list[dict] | None = None,
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
 
@@ -1106,6 +1107,11 @@ def analyze_beats(
             mode with ``kick`` in ``hit_types`` only. Struck 808s become
             candidates of their own (``_add_808_attacks``); the result gains
             ``attacks_808`` with the decision on each. ``None`` changes nothing.
+        intro_onsets: ``src.drum_hits.low_onsets`` of the full mix; with
+            ``attacks_808`` only. When the song's first cut is an 808, the
+            onsets that carry the beat before it (``src.drum_hits.intro_beats``)
+            get cuts too; the result gains ``intro_beats`` with the decision on
+            each. ``None`` changes nothing.
 
     Returns:
         dict with ``bpm`` (float), ``duration`` (float, seconds),
@@ -1315,9 +1321,19 @@ def analyze_beats(
             chosen = np.array([bool(t & set(hit_types)) for t in drum_hits["types"]], bool)
             new = _make_candidates([a["time"] for a in attacks_808],
                                    *_meas(y, onset_norm, y_gate, onset_gate), sr, bass_norm)
-            drum_hits = _add_808_attacks(cands, new, attacks_808, drum_hits,
-                                         np.asarray(drum_hits["times"], float)[loud & chosen], level_gate)
+            taken = np.asarray(drum_hits["times"], float)[loud & chosen]
+            drum_hits = _add_808_attacks(cands, new, attacks_808, drum_hits, taken, level_gate)
             extra["attacks_808"] = attacks_808
+            if intro_onsets is not None:
+                from src.drum_hits import intro_beats
+
+                strikes = [a["time"] for a in attacks_808 if a["decision"] == "808"]
+                first = strikes and (not taken.size or min(strikes) < taken.min())  # else drums carry the intro
+                extra["intro_beats"] = rows = intro_beats(intro_onsets, strikes, level_gate) if first else []
+                found = [dict(r, decision="808") for r in rows if r["decision"] == "beat"]
+                new = _make_candidates([r["time"] for r in found],
+                                       *_meas(y, onset_norm, y_gate, onset_gate), sr, bass_norm)
+                drum_hits = _add_808_attacks(cands, new, found, drum_hits, taken, level_gate)
         strong = chosen_hits(drum_hits, list(hit_types), hit_percentiles)
         hit_all_t = np.asarray(drum_hits["times"], float)
         hit_all_s = np.asarray(drum_hits["strengths"], float)
