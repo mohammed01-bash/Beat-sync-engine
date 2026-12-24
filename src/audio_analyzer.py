@@ -646,6 +646,32 @@ def _keep_steady_hits(cands: list[_Candidate], hits: dict, duration: float, leve
     return out
 
 
+def _keep_main_beats(cands: list[_Candidate], beats, times: np.ndarray) -> dict:
+    """``--main-beats``: of the kept cuts only those on a tracked beat, and whole rolls, stay.
+
+    ``times`` are the drum onsets the cuts are assigned to. Dropped cuts get
+    the reason ``off beat``, roll hits the tag ``roll``. When the grid doesn't
+    fit the song (``src.main_beats.fit_grid``) nothing changes. Returns the
+    fit plus the cut counts.
+    """
+    from src import main_beats as mb
+
+    kept = sorted((c for c in cands if c.reason is None), key=lambda c: times[c.hit_index])
+    fit = mb.fit_grid(beats, [times[c.hit_index] for c in kept if set((c.hit or "").upper()) & {"K", "S"}])
+    fit.update(before=len(kept), cuts=len(kept), rolls=0)
+    if fit["misfit"]:
+        return fit
+    grid = np.sort(np.asarray(beats, float)) + fit["offset"]
+    keep, roll, _ = mb.pick([times[c.hit_index] for c in kept], [c.level_db for c in kept], grid)
+    for c, stays, rolls in zip(kept, keep, roll):
+        if not stays:
+            c.reason = "off beat"
+        elif rolls:
+            c.tag = "roll"
+    fit.update(cuts=int(keep.sum()), rolls=int(roll.sum()))
+    return fit
+
+
 ROLL_MIN_HITS = 3  # a roll: at least this many consecutive chosen-type hits ...
 ROLL_REGULARITY = 1.3  # ... whose gaps differ by at most this factor (longest / shortest) ...
 ROLL_GRID_FRACTION = 0.9  # ... and are shorter than this fraction of the grid step at the point
@@ -997,6 +1023,7 @@ def analyze_beats(
     steady_hits: bool = False,
     skip_doubles: list[str] | None = None,
     intro_onsets: list[dict] | None = None,
+    main_beats: bool = False,
 ) -> dict:
     """Detect beats in an audio file and derive video cut points.
 
@@ -1158,6 +1185,10 @@ def analyze_beats(
             onsets that carry the beat before it (``src.drum_hits.intro_beats``)
             get cuts too; the result gains ``intro_beats`` with the decision on
             each. ``None`` changes nothing.
+        main_beats: ``spikes`` mode with ``hit_types`` and external ``beats``
+            only: after all other gates, keep only the cuts on a tracked beat
+            and whole rolls (``_keep_main_beats``; debug reason ``off beat``);
+            the result gains ``main_beats``. ``False`` changes nothing.
 
     Returns:
         dict with ``bpm`` (float), ``duration`` (float, seconds),
@@ -1401,6 +1432,8 @@ def analyze_beats(
             labels = [{names[p[0]] for p in c.hit.upper().split("+") if p[:1] in names} for c in kept]
             for i, why in doubled_kicks([hit_all_t[c.hit_index] for c in kept], labels, skip_doubles).items():
                 kept[i].reason = why
+        if main_beats and mode == "spikes" and beats is not None:
+            extra["main_beats"] = _keep_main_beats(cands, beats.get("beats") or [], hit_all_t)
         cut_points = [0.0] + sorted(round(c.cut_time, 6) for c in cands if c.reason is None) + [round(duration, 6)]
     else:
         cut_points = _space_cuts(cands, duration, beat_offset)

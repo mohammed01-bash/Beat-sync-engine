@@ -208,6 +208,13 @@ def build_parser() -> argparse.ArgumentParser:
                              "kick, without a snare on it (the first stays). Runs of 3 or more cuts less than 0.2 s "
                              "apart are rolls and never touched. pickup, repeat or pickup,repeat (default: off, "
                              "--auto included).")
+    parser.add_argument("--main-beats", action=argparse.BooleanOptionalAction, default=False,
+                        help="--auto in spikes mode: cut only on the song's main beats. Of the hits --auto cuts on, "
+                             "only those within 70 ms of a tracked beat stay (the loudest one per beat, the grid's "
+                             "own constant offset corrected), and whole rolls (4 or more hits up to 0.2 s apart). "
+                             "Cuts stay on the real hit; a beat without a hit gets none. When the tracked beats "
+                             "don't fit the song, all --auto cuts stay and the reason is printed. --debug shows "
+                             "'no (off beat)' (default: off, --auto included).")
     parser.add_argument("--strict-snares", action=argparse.BooleanOptionalAction, default=False,
                         help="--hits, experimental: a hit labelled only snare that is clearly closer to the "
                              "song's hats than to its kick+snare backbeat counts as a hat even in songs whose "
@@ -688,6 +695,11 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         kwargs["snap_audio"] = stems["drums"]
     if args.gate_source == "drums":
         kwargs.update(gate_audio=stems["drums"], gate_source="drums")
+    main_beats = args.main_beats and args.auto and args.mode == "spikes" and hits is not None and beats is not None
+    if main_beats:
+        kwargs["main_beats"] = True
+    elif args.main_beats:
+        log("Note: --main-beats needs --auto in spikes mode with --hits and a neural beat tracker; ignored.")
     if args.skip_doubles and hits is None:
         log("Note: --skip-doubles needs --hits; ignored.")
     ringing_808 = None
@@ -723,6 +735,8 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
         else:
             log(f"Note: --density auto only applies in beats mode; ignored in {args.mode} mode.")
     analysis = analyze_beats(args.audio, **kwargs)
+    if main_beats:
+        log(main_beats_line(analysis["main_beats"]))
     if ringing_808:
         analysis["ringing_808"] = ringing_808
     if density_method:
@@ -745,6 +759,16 @@ def run_analysis(args: argparse.Namespace, log=print) -> dict:
             downbeats=analysis.get("downbeats") or None)
         analysis["sections"], analysis["section_method"] = sections, method
     return analysis
+
+
+def main_beats_line(fit: dict) -> str:
+    """What --main-beats did, or why it did nothing."""
+    if fit["misfit"]:
+        return f"Main beats: the beat grid doesn't fit this song: {fit['misfit']}. All {fit['before']} --auto cuts stay."
+    return (f"Main beats: {fit['cuts']} of {fit['before']} cuts are on a beat"
+            + (f" or in a roll ({fit['rolls']} roll hits)" if fit["rolls"] else "")
+            + f"; the tracked beats are {abs(fit['offset']) * 1000:.0f} ms "
+            f"{'late' if fit['offset'] < 0 else 'early'}, corrected")
 
 
 def adaptive_summary(analysis: dict) -> list[str]:
