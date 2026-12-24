@@ -67,6 +67,12 @@ Anything you set yourself, on the command line or in a preset, overrides the aut
 - `--skip-doubles pickup`, `repeat` or `pickup,repeat` (off by default) makes one cut out of a double hit.
   `pickup` drops a kick up to 0.2 s before a snare; `repeat` drops a kick 0.2-0.32 s after another kick. Three or
   more cuts less than 0.2 s apart are a roll and stay.
+- `--main-beats` (off by default) cuts only on the song's main beats. Of the hits `--auto` cuts on, it keeps the
+  ones within 70 ms of a tracked beat, the loudest one per beat, and whole rolls (4 or more hits up to 0.2 s apart).
+  A constant offset between the tracked beats and the hits is corrected first. Cuts stay on the real hit, and a
+  beat without a hit gets no cut. A beat without a cut can also take a quieter snare, down to a limit from the
+  song's own snares (never below -12 dB). When the tracked beats don't fit the song, all `--auto` cuts stay and
+  the reason is printed. `--debug` shows the removed hits as `no (off beat)`.
 - `--cut-808` (experimental, off by default) gives every struck 808 in the bass stem its own cut, for songs
   whose kicks are 808s. Slides and swells of a held 808 give no cut; `--debug` lists every candidate. A kick in
   the drums stem that is only the 808 still ringing (nothing starts there in the full mix) gets no cut. In songs
