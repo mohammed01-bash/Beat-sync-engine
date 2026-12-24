@@ -52,6 +52,17 @@ def fit_grid(beats, strong) -> dict:
     return out
 
 
+def snare_limit(levels) -> float:
+    """Level limit for snare-only hits on a beat, from the ``levels`` (dBFS) of all the song's snare-only hits.
+
+    The same rule as the song's kick/snare limit (``song_level_limit``: P90 - 4 dB,
+    never below -12), measured without the kicks, which are often much louder.
+    """
+    from src.auto_settings import song_level_limit
+
+    return song_level_limit(levels)[0]
+
+
 def in_rolls(times) -> np.ndarray:
     """Mask of the sorted ``times`` that belong to a roll."""
     times = np.asarray(times, float)

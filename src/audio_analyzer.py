@@ -646,29 +646,50 @@ def _keep_steady_hits(cands: list[_Candidate], hits: dict, duration: float, leve
     return out
 
 
-def _keep_main_beats(cands: list[_Candidate], beats, times: np.ndarray) -> dict:
+def _keep_main_beats(cands: list[_Candidate], beats, hits: dict, duration: float, level_gate: float,
+                     window: float) -> dict:
     """``--main-beats``: of the kept cuts only those on a tracked beat, and whole rolls, stay.
 
-    ``times`` are the drum onsets the cuts are assigned to. Dropped cuts get
-    the reason ``off beat``, roll hits the tag ``roll``. When the grid doesn't
-    fit the song (``src.main_beats.fit_grid``) nothing changes. Returns the
-    fit plus the cut counts.
+    Dropped cuts get the reason ``off beat``, roll hits the tag ``roll``. Then
+    each beat still without a cut takes its loudest ``quiet`` hit labelled
+    snare only that reaches the song's own snare limit
+    (``src.main_beats.snare_limit``; tag ``quiet snare``). When the grid
+    doesn't fit the song (``src.main_beats.fit_grid``) nothing changes.
+    Returns the fit plus the cut counts.
     """
     from src import main_beats as mb
 
+    times = np.asarray(hits["times"], float)
     kept = sorted((c for c in cands if c.reason is None), key=lambda c: times[c.hit_index])
     fit = mb.fit_grid(beats, [times[c.hit_index] for c in kept if set((c.hit or "").upper()) & {"K", "S"}])
-    fit.update(before=len(kept), cuts=len(kept), rolls=0)
+    fit.update(before=len(kept), cuts=len(kept), rolls=0, quiet_snares=0, snare_limit=None)
     if fit["misfit"]:
         return fit
     grid = np.sort(np.asarray(beats, float)) + fit["offset"]
-    keep, roll, _ = mb.pick([times[c.hit_index] for c in kept], [c.level_db for c in kept], grid)
+    keep, roll, used = mb.pick([times[c.hit_index] for c in kept], [c.level_db for c in kept], grid)
     for c, stays, rolls in zip(kept, keep, roll):
         if not stays:
             c.reason = "off beat"
         elif rolls:
             c.tag = "roll"
     fit.update(cuts=int(keep.sum()), rolls=int(roll.sum()))
+
+    snares = [c for c in cands if c.hit in ("S", "S*")]
+    if not snares:
+        return fit
+    limit = fit["snare_limit"] = min(level_gate, mb.snare_limit([c.level_db for c in snares]))
+    cuts = [c.cut_time for c in kept if c.reason is None]
+    for c in sorted((c for c in snares if c.reason == "quiet" and c.level_db >= limit), key=lambda c: -c.level_db):
+        near = [int(i) for i in np.flatnonzero(np.abs(times - c.time) <= window + 1e-9) if "snare" in hits["types"][i]]
+        hit = min(near, key=lambda i: abs(times[i] - c.time))
+        (beat,), (on,) = mb.nearest_beat([times[hit]], grid)
+        if not on or int(beat) in used or not 0.0 < c.cut_time < duration \
+                or any(abs(c.cut_time - t) < c.gap for t in cuts):
+            continue
+        used.add(int(beat))
+        cuts.append(c.cut_time)
+        c.reason, c.tag, c.hit_index, c.hit_kind = None, "quiet snare", hit, "snare"
+        fit["quiet_snares"] += 1
     return fit
 
 
@@ -1187,8 +1208,9 @@ def analyze_beats(
             each. ``None`` changes nothing.
         main_beats: ``spikes`` mode with ``hit_types`` and external ``beats``
             only: after all other gates, keep only the cuts on a tracked beat
-            and whole rolls (``_keep_main_beats``; debug reason ``off beat``);
-            the result gains ``main_beats``. ``False`` changes nothing.
+            and whole rolls (``_keep_main_beats``; debug reason ``off beat``),
+            plus snare-only hits on a free beat down to a level limit of their
+            own (debug ``quiet snare``), also below ``min_level_db``; the result gains ``main_beats``. ``False`` changes nothing.
 
     Returns:
         dict with ``bpm`` (float), ``duration`` (float, seconds),
@@ -1433,7 +1455,8 @@ def analyze_beats(
             for i, why in doubled_kicks([hit_all_t[c.hit_index] for c in kept], labels, skip_doubles).items():
                 kept[i].reason = why
         if main_beats and mode == "spikes" and beats is not None:
-            extra["main_beats"] = _keep_main_beats(cands, beats.get("beats") or [], hit_all_t)
+            extra["main_beats"] = _keep_main_beats(cands, beats.get("beats") or [], drum_hits, duration, level_gate,
+                                                   hit_window_ms / 1000.0)
         cut_points = [0.0] + sorted(round(c.cut_time, 6) for c in cands if c.reason is None) + [round(duration, 6)]
     else:
         cut_points = _space_cuts(cands, duration, beat_offset)

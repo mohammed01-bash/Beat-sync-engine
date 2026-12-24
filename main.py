@@ -212,6 +212,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="--auto in spikes mode: cut only on the song's main beats. Of the hits --auto cuts on, "
                              "only those within 70 ms of a tracked beat stay (the loudest one per beat, the grid's "
                              "own constant offset corrected), and whole rolls (4 or more hits up to 0.2 s apart). "
+                             "A beat without a cut also takes a quieter hit that is only a snare, down to a limit "
+                             "from the song's own snares (-12 dB at the lowest, also below --min-level-db). "
                              "Cuts stay on the real hit; a beat without a hit gets none. When the tracked beats "
                              "don't fit the song, all --auto cuts stay and the reason is printed. --debug shows "
                              "'no (off beat)' (default: off, --auto included).")
@@ -767,6 +769,8 @@ def main_beats_line(fit: dict) -> str:
         return f"Main beats: the beat grid doesn't fit this song: {fit['misfit']}. All {fit['before']} --auto cuts stay."
     return (f"Main beats: {fit['cuts']} of {fit['before']} cuts are on a beat"
             + (f" or in a roll ({fit['rolls']} roll hits)" if fit["rolls"] else "")
+            + (f"; {fit['quiet_snares']} quiet snares on a beat added (limit {fit['snare_limit']:g} dB)"
+               if fit["quiet_snares"] else "")
             + f"; the tracked beats are {abs(fit['offset']) * 1000:.0f} ms "
             f"{'late' if fit['offset'] < 0 else 'early'}, corrected")
 

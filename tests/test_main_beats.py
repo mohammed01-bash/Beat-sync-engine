@@ -11,12 +11,13 @@ from src.audio_analyzer import _Candidate, _keep_main_beats
 BEATS = np.arange(1.0, 9.0, 0.5)
 
 
-def _run(hits, beats=BEATS):
+def _run(hits, beats=BEATS, gate=-5.0):
     """``hits``: ``(time, label, level[, reason])``. Returns ``(fit, kept times, candidates)``."""
     cands = [_Candidate(time=h[0], cut_time=h[0], hit=h[1], level_db=h[2], hit_index=None if h[3:] else i,
                         reason=h[3] if h[3:] else None) for i, h in enumerate(hits)]
-    times = np.array([h[0] for h in hits])
-    fit = _keep_main_beats(cands, beats, times)
+    names = {"K": "kick", "S": "snare", "H": "hat"}
+    drums = {"times": [h[0] for h in hits], "types": [{names[p[0]] for p in h[1].split("+") if p} for h in hits]}
+    fit = _keep_main_beats(cands, beats, drums, 10.0, gate, 0.04)
     return fit, [c.time for c in cands if c.reason is None], cands
 
 
@@ -85,9 +86,52 @@ def test_missed_beats_are_not_irregular():
 
 
 def test_line_reports_the_offset():
-    fit = {"misfit": None, "cuts": 5, "before": 9, "rolls": 0, "offset": -0.02}
+    fit = {"misfit": None, "cuts": 5, "before": 9, "rolls": 0, "quiet_snares": 0, "offset": -0.02}
     assert "5 of 9" in main_beats_line(fit) and "20 ms late" in main_beats_line(fit)
     assert "4 roll hits" in main_beats_line({**fit, "rolls": 4})
+    line = main_beats_line({**fit, "quiet_snares": 3, "snare_limit": -9.5})
+    assert "3 quiet snares" in line and "-9.5 dB" in line
+
+
+KICKS = [(t, "K", -1.0) for t in BEATS[::2]]
+
+
+def test_quiet_snares_on_a_free_beat_come_back():
+    snares = [(t, "S", -9.0, "quiet") for t in BEATS[1::2]]
+    fit, kept, cands = _run(sorted(KICKS + snares))
+    assert kept == list(BEATS)
+    assert fit["quiet_snares"] == 8 and fit["snare_limit"] == -12.0 and fit["cuts"] == 8
+    back = [c for c in cands if c.tag == "quiet snare"]
+    assert len(back) == 8 and all(c.hit_kind == "snare" and cands[c.hit_index] is c for c in back)
+
+
+@pytest.mark.parametrize("extra", [
+    (1.25, "S", -9.0, "quiet"),  # off beat
+    (1.5, "K", -9.0, "quiet"), (1.5, "K+S", -9.0, "quiet"), (1.5, "H", -9.0, "quiet"),  # not only a snare
+    (1.5, "S", -12.5, "quiet"),  # below the floor
+    (1.03, "S", -9.0, "quiet"),  # the beat has its cut
+    (1.5, "S", -9.0, "low energy"),  # dropped for another reason than its level
+])
+def test_other_quiet_hits_stay_out(extra):
+    assert _run(sorted(KICKS + [extra]))[1] == list(BEATS[::2])
+
+
+def test_loud_snares_set_the_limit():
+    """In a song with loud snares a much quieter one is no beat: P90 - 4 dB, or the gate."""
+    loud = [(t, "S", 0.0) for t in BEATS[1:-2:2]]
+    fit, kept, _ = _run(sorted(KICKS + loud + [(BEATS[-1], "S", -5.5, "quiet")]))
+    assert fit["snare_limit"] == -5.0 and BEATS[-1] not in kept
+
+
+def test_only_one_quiet_snare_per_beat_and_the_loudest():
+    pair = [(1.48, "S", -10.0, "quiet"), (1.53, "S*", -9.0, "quiet")]
+    assert _run(sorted(KICKS + pair))[1][:3] == [1.0, 1.53, 2.0]
+
+
+def test_no_quiet_snares_without_a_grid():
+    hits = sorted(KICKS + [(1.5, "S", -9.0, "quiet")])
+    fit, kept, _ = _run(hits, [])
+    assert fit["quiet_snares"] == 0 and len(kept) == len(KICKS)
 
 
 def test_flag_is_off_by_default():
